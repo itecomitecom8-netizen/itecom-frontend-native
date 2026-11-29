@@ -26,8 +26,28 @@ export function isSlowConnection(): boolean {
   return !!c.saveData || ['slow-2g', '2g', '3g'].includes(c.effectiveType);
 }
 
-/** Adresse à lire selon la qualité choisie (ou automatique) et les versions disponibles. */
-export function pickVideoUrl(hdUrl: string | null | undefined, lightUrl: string | null | undefined): string | null {
+let nativeHls: boolean | null = null;
+
+/** Le navigateur lit-il le streaming HLS tout seul (Safari, iPhone, Chrome Android) ? Sans bibliothèque externe. */
+export function supportsNativeHls(): boolean {
+  if (nativeHls === null) {
+    try {
+      nativeHls = !!document.createElement('video').canPlayType('application/vnd.apple.mpegurl');
+    } catch {
+      nativeHls = false;
+    }
+  }
+  return nativeHls;
+}
+
+/**
+ * Adresse à lire selon la qualité choisie (ou automatique) et les versions disponibles.
+ * En automatique, le streaming HLS est préféré quand le navigateur le lit : la qualité s'adapte en pleine lecture.
+ * Ailleurs (Chrome, Edge, Firefox sur ordinateur), le MP4 de la qualité choisie.
+ */
+export function pickVideoUrl(hdUrl: string | null | undefined, lightUrl: string | null | undefined,
+                             hlsUrl?: string | null): string | null {
+  if (hlsUrl && navigator.onLine && getVideoQuality() === 'auto' && supportsNativeHls()) return hlsUrl;
   if (!lightUrl) return hdUrl ?? null;
   if (!hdUrl) return lightUrl;
   const q = getVideoQuality();

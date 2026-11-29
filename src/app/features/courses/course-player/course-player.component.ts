@@ -76,7 +76,7 @@ export class CoursePlayerComponent implements OnInit, OnDestroy {
   get videoSrc(): string | null {
     if (!this.currentLesson) return null;
     return this.offline.downloadedVideo(this.courseId, this.currentLesson.id)
-      ?? pickVideoUrl(this.currentLesson.videoUrl, this.currentLesson.videoLightUrl);
+      ?? pickVideoUrl(this.currentLesson.videoUrl, this.currentLesson.videoLightUrl, this.currentLesson.videoHlsUrl);
   }
 
   setQuality(q: VideoQuality) {

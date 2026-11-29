@@ -6,9 +6,12 @@ import { SILENT_ERRORS } from '../../core/interceptors/error.interceptor';
 import { firstValueFrom } from 'rxjs';
 import { AuthService } from '../../core/services/auth.service';
 import { DialogService } from '../../core/services/dialog.service';
-import { checkMicrophone, explainMicError, loadJitsiScript, RESILIENT_JITSI_CONFIG, ScreenWakeLock } from './microphone-check';
+import { checkMicrophone, ScreenWakeLock } from './microphone-check';
+import { LivePlayerComponent } from './live-player.component';
+import { ClassSidePanelComponent } from './class-side-panel.component';
+import { StudentFloorComponent } from './student-floor.component';
+import { VoiceLink, voiceSocketUrl } from './voice-link';
 
-declare const JitsiMeetExternalAPI: any;
 
 interface VirtualClass {
   id: number;
@@ -30,18 +33,10 @@ interface RollCall {
   expected: number; present: number; noAnswer: number; notConnected: number; students: RollCallLine[];
 }
 
-interface JitsiTokenResponse {
-  token: string;
-  domain: string;
-  /** Nom affiché dans la salle, « (Professeur) » pour le professeur de la séance. */
-  displayName?: string;
-  roomName: string;
-}
-
 @Component({
   selector: 'app-virtual-class-room',
   standalone: true,
-  imports: [CommonModule, RouterLink],
+  imports: [CommonModule, RouterLink, LivePlayerComponent, ClassSidePanelComponent, StudentFloorComponent],
   template: `
     <!-- Fin de séance dans moins de 2 minutes : chrono pour le professeur / l'administrateur -->
     <div *ngIf="isTeacher && endCountdown !== null" class="end-countdown shadow-lg" role="alert" aria-live="assertive">
@@ -88,7 +83,7 @@ interface JitsiTokenResponse {
           <button class="btn btn-outline-secondary btn-sm" (click)="snoozeReminder()">Dans 5 minutes</button>
         </div>
 
-        <div *ngIf="isTeacher && joined" class="card border-0 shadow-sm mb-3">
+        <div *ngIf="isTeacher" class="card border-0 shadow-sm mb-3">
           <div class="card-body py-3">
             <div class="d-flex flex-wrap align-items-center gap-3">
               <span class="fw-semibold"><i class="bi bi-person-raised-hand me-2 text-primary"></i>Appel des étudiants</span>
@@ -118,60 +113,102 @@ interface JitsiTokenResponse {
           </div>
         </div>
 
-        <div *ngIf="isTeacher" class="card border-0 shadow-sm mb-3">
-          <div class="card-body d-flex align-items-center gap-3 py-3">
-            <span class="fw-semibold"><i class="bi bi-record-circle me-2 text-danger"></i>Enregistrement de la session</span>
-            <button class="btn btn-sm btn-danger" *ngIf="!recording" (click)="startRecording()">
-              <i class="bi bi-record-circle me-1"></i>Démarrer l'enregistrement
-            </button>
-            <button class="btn btn-sm btn-outline-danger" *ngIf="recording" (click)="confirmStopRecording()">
-              <i class="bi bi-stop-circle me-1"></i>Arrêter l'enregistrement
-            </button>
-            <span *ngIf="recording" class="badge bg-danger">
-              <i class="bi bi-record-circle-fill me-1"></i>Enregistrement en cours...
-            </span>
-            <button class="btn btn-sm btn-outline-secondary" *ngIf="hasSomethingRecorded && !uploading && !ending"
-                    (click)="discardRecording()" [disabled]="discarding">
-              <span *ngIf="discarding" class="spinner-border spinner-border-sm me-1"></span>
-              <i *ngIf="!discarding" class="bi bi-trash3 me-1"></i>Supprimer l'enregistrement
-            </button>
-            <span *ngIf="recording && lastSavedAt" class="text-success small" title="Le cours est envoyé à la plateforme pendant l'enregistrement">
-              <i class="bi bi-cloud-check me-1"></i>Sauvegardé automatiquement à {{ lastSavedAt | date:'HH:mm:ss' }}
-            </span>
-            <span *ngIf="uploading" class="text-muted small">
-              <span class="spinner-border spinner-border-sm me-1"></span>Envoi de l'enregistrement...
-            </span>
-            <button class="btn btn-sm btn-outline-secondary" (click)="endSession()" [disabled]="ending">
-              <span *ngIf="ending" class="spinner-border spinner-border-sm me-1"></span>
-              <i *ngIf="!ending" class="bi bi-box-arrow-right me-1"></i>
-              {{ ending ? "Sauvegarde de l'enregistrement..." : 'Terminer la session' }}
-            </button>
-          </div>
-        </div>
+        <div class="row g-3">
+          <div class="col-lg-8 col-xl-9">
+            <!-- Scène : ce que tout le monde regarde -->
+            <div class="stage">
+              <!-- Professeur qui diffuse : aperçu de ce que voient les étudiants (sans le son, pour éviter l'écho) -->
+              <video #preview [hidden]="!recording" class="stage-video" muted playsinline autoplay></video>
+              <!-- Étudiants, et animateurs qui ne diffusent pas : le direct -->
+              <app-live-player *ngIf="!isTeacher || liveByOther" [statusUrl]="'/api/virtual-classes/' + vc.id + '/live'"
+                               [forceMute]="studentSpeaking"></app-live-player>
+              <!-- Professeur pas encore en direct -->
+              <div *ngIf="isTeacher && !recording && !liveByOther" class="stage-idle">
+                <i class="bi bi-broadcast display-5 mb-2"></i>
+                <div class="fw-semibold fs-5">Lancez le cours</div>
+                <div class="small opacity-75 mb-3 text-center px-3">
+                  Partagez votre écran (diapositives, documents) ou votre caméra. Les étudiants vous voient et vous entendent
+                  avec 10 à 20 s de décalage ; le cours est enregistré en même temps.
+                </div>
+                <div class="d-flex flex-wrap gap-2 justify-content-center">
+                  <button class="btn btn-danger" [disabled]="uploading" (click)="startBroadcast('screen')">
+                    <i class="bi bi-display me-1"></i>Partager mon écran</button>
+                  <button class="btn btn-outline-light" [disabled]="uploading" (click)="startBroadcast('camera')">
+                    <i class="bi bi-camera-video me-1"></i>Ma caméra</button>
+                </div>
+              </div>
+            </div>
 
-        <div *ngIf="isTeacher" class="card border-0 shadow-sm mb-3">
-          <div class="card-body py-3">
-            <h6 class="fw-bold mb-2">
-              <i class="bi bi-people-fill me-2 text-primary"></i>Participants connectés
-              <span class="badge bg-primary ms-1">{{ connectedParticipants.length }}</span>
-            </h6>
-            <div *ngIf="connectedParticipants.length === 0" class="text-muted small">
-              Aucun étudiant connecté pour le moment.
-            </div>
-            <div class="d-flex flex-wrap gap-2">
-              <span class="badge bg-light text-dark border d-flex align-items-center gap-1 py-2 px-3" *ngFor="let p of connectedParticipants">
-                <i class="bi bi-person-circle text-success"></i>{{ p.name }}
+            <!-- Étudiant : lever la main, puis parler au professeur -->
+            <app-student-floor *ngIf="!isTeacher" [apiBase]="'/api/virtual-classes/' + vc.id" [voiceUrl]="studentVoiceUrl"
+                               (speakingChange)="studentSpeaking = $event"></app-student-floor>
+
+            <!-- Barre d'outils (animateurs) -->
+            <div *ngIf="isTeacher" class="toolbar">
+              <ng-container *ngIf="recording">
+                <span class="badge bg-danger me-1"><i class="bi bi-broadcast me-1"></i>EN DIRECT</span>
+                <button class="tool" [class.on]="broadcastSource === 'screen'" [disabled]="switchingSource"
+                        (click)="broadcastSource === 'screen' ? null : switchSource('screen')" title="Partager l'écran">
+                  <i class="bi bi-display"></i><span>Écran</span></button>
+                <button class="tool" [class.on]="broadcastSource === 'camera'" [disabled]="switchingSource"
+                        (click)="broadcastSource === 'camera' ? null : switchSource('camera')" title="Caméra">
+                  <i class="bi bi-camera-video"></i><span>Caméra</span></button>
+                <button class="tool" [class.off]="!micOn" (click)="toggleMic()" [title]="micOn ? 'Couper le micro' : 'Activer le micro'">
+                  <i class="bi" [ngClass]="micOn ? 'bi-mic-fill' : 'bi-mic-mute-fill'"></i>
+                  <span>{{ micOn ? 'Micro' : 'Micro coupé' }}</span>
+                  <span class="mic-level"><span [style.width.%]="micOn ? micLevel * 100 : 0"></span></span>
+                </button>
+                <button class="tool danger" (click)="confirmStopRecording()" title="Arrêter la diffusion">
+                  <i class="bi bi-stop-circle"></i><span>Arrêter</span></button>
+              </ng-container>
+              <span *ngIf="!recording && liveByOther" class="badge bg-danger"><i class="bi bi-broadcast me-1"></i>EN DIRECT · {{ liveBy }}</span>
+              <button *ngIf="floorCanManage" class="tool" [class.on]="hands.length > 0" (click)="showHands = !showHands" title="Mains levées">
+                <i class="bi bi-hand-index-thumb"></i><span>Mains <span *ngIf="hands.length" class="badge bg-warning text-dark">{{ hands.length }}</span></span></button>
+              <button class="tool" [disabled]="rollCallBusy || activeRollCall?.open" (click)="startRollCall()" title="Faire l'appel">
+                <i class="bi bi-person-raised-hand"></i><span>Appel</span></button>
+              <span class="flex-grow-1"></span>
+              <span *ngIf="switchingSource" class="small text-light opacity-75"><span class="spinner-border spinner-border-sm me-1"></span>Changement…</span>
+              <span *ngIf="recording && lastSavedAt" class="small text-light opacity-75" title="Le cours est envoyé à la plateforme en continu">
+                <i class="bi bi-cloud-check me-1"></i>{{ lastSavedAt | date:'HH:mm:ss' }}
+                <span *ngIf="chunksLeft > 2" class="text-warning ms-1">({{ chunksLeft }} en attente)</span>
               </span>
+              <button *ngIf="hasSomethingRecorded && !uploading && !ending && canControl" class="tool" (click)="discardRecording()"
+                      [disabled]="discarding" title="Supprimer l'enregistrement">
+                <i class="bi bi-trash3"></i><span>Supprimer</span></button>
+              <button *ngIf="canControl" class="tool end" (click)="endSession()" [disabled]="ending" title="Terminer la séance">
+                <span *ngIf="ending" class="spinner-border spinner-border-sm"></span>
+                <i *ngIf="!ending" class="bi bi-box-arrow-right"></i><span>Terminer</span></button>
             </div>
-          </div>
-        </div>
+            <!-- Prise de parole : étudiant qui parle, mains levées -->
+            <div *ngIf="isTeacher && floorCanManage && (speaker || (showHands && hands.length) || (hands.length && !speaker))" class="hands-bar">
+              <div *ngIf="speaker" class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                <span class="rec-dot"></span>
+                <strong>{{ speaker.name }}</strong><span class="small">a la parole</span>
+                <span *ngIf="!voiceReady" class="small text-muted"><span class="spinner-border spinner-border-sm me-1"></span>en attente de son micro…</span>
+                <span *ngIf="voiceReady" class="mic-level dark"><span [style.width.%]="speakerLevel * 100"></span></span>
+                <span *ngIf="!recording" class="small text-warning">Vous ne diffusez pas : vous seul(e) l'entendez.</span>
+                <button class="btn btn-sm btn-outline-danger ms-auto" (click)="revokeFloor()"><i class="bi bi-mic-mute me-1"></i>Retirer la parole</button>
+              </div>
+              <div *ngFor="let h of hands" class="d-flex align-items-center gap-2 py-1">
+                <i class="bi bi-hand-index-thumb-fill text-warning"></i>
+                <span class="flex-grow-1">{{ h.name }}</span>
+                <span class="small text-muted">{{ h.raisedAt | date:'HH:mm' }}</span>
+                <button class="btn btn-sm btn-success" [disabled]="!!speaker" (click)="grantFloor(h.key)"
+                        [title]="speaker ? 'Retirez d’abord la parole à ' + speaker.name : ''">
+                  <i class="bi bi-mic me-1"></i>Donner la parole</button>
+              </div>
+            </div>
+
+            <p *ngIf="isTeacher && !recording && liveByOther" class="small text-muted mt-2 mb-0">
+              Seul(e) {{ liveBy }} peut arrêter la diffusion ou terminer la séance avant la fin prévue.
+            </p>
 
         <div *ngIf="uploadSuccess" class="alert alert-success">
           <i class="bi bi-check-circle me-2"></i>Cours enregistré dans la plateforme. Vous le retrouverez dans l'onglet « Passées » des Classes virtuelles une fois la séance terminée.
         </div>
         <div *ngIf="uploading && !recording" class="alert alert-warning d-flex gap-2 align-items-center">
           <span class="spinner-border spinner-border-sm"></span>
-          <span>Envoi de l'enregistrement<span *ngIf="chunksLeft"> : encore {{ chunksLeft }} morceau(x) de 20 s</span>.
+          <span>Envoi de la fin du cours<span *ngIf="chunksLeft"> : encore {{ chunksLeft }} morceau(x) de 2 s</span>.
             <strong>Ne fermez pas cette page.</strong></span>
         </div>
         <div *ngIf="uploadError" class="alert alert-danger">
@@ -188,40 +225,17 @@ interface JitsiTokenResponse {
 
         <div *ngIf="offline" class="alert alert-danger d-flex gap-2" role="alert">
           <i class="bi bi-wifi-off"></i>
-          <span>Connexion internet perdue. Restez sur cette page : la visio se reconnecte automatiquement dès le retour du réseau.</span>
-        </div>
-        <div *ngIf="joined && micMuted && !isTeacher" class="alert alert-secondary small py-2 d-flex gap-2" role="status">
-          <i class="bi bi-mic-mute-fill text-danger"></i>
-          <span>Votre micro est coupé. Pour parler, touchez le bouton <strong>micro</strong> en bas de la vidéo.</span>
-        </div>
-        <div *ngIf="!joined && !offline" class="alert alert-info d-flex flex-wrap align-items-center gap-2">
-          <i class="bi bi-info-circle me-2"></i>
-          <span class="flex-grow-1">
-            Si une fenêtre <strong>"Rejoindre la réunion" / "Join Meeting"</strong> s'affiche dans la vidéo ci-dessous
-            (avec les réglages caméra/micro), cliquez dessus pour entrer dans la session.
-          </span>
-          <button *ngIf="showReload" class="btn btn-sm btn-outline-primary" (click)="reloadConference()">
-            <i class="bi bi-arrow-clockwise me-1"></i>Recharger la visioconférence
-          </button>
+          <span>Connexion internet perdue. Restez sur cette page : le cours reprend automatiquement dès le retour du réseau.</span>
         </div>
 
-        <details *ngIf="!isTeacher" class="small text-muted mb-2">
-          <summary><i class="bi bi-mic me-1"></i>On ne vous entend pas ?</summary>
-          <ul class="mb-0 mt-1 ps-3">
-            <li>Gardez l'écran allumé et cette page ouverte : en veille ou dans une autre application, le téléphone coupe le micro.</li>
-            <li>Vérifiez le micro choisi : flèche <strong>^</strong> à côté du bouton micro, en bas de la vidéo.</li>
-            <li>Après un appel WhatsApp ou téléphonique, rechargez la page.</li>
-            <li>Connexion faible : coupez votre caméra, le son passera mieux.</li>
-          </ul>
-        </details>
-        <div #jitsiContainer style="width:100%; height:75vh; border-radius:12px; overflow:hidden" class="shadow-sm"></div>
-
-        <details class="mt-3">
-          <summary class="text-muted small">Diagnostic technique (en cas de problème de connexion)</summary>
-          <div class="bg-dark text-light p-2 mt-1 rounded small" style="font-family:monospace; max-height:200px; overflow:auto">
-            <div *ngFor="let line of debugLog">{{ line }}</div>
           </div>
-        </details>
+
+          <!-- Chat et participants, à côté de la vidéo -->
+          <div class="col-lg-4 col-xl-3">
+            <app-class-side-panel [apiBase]="'/api/virtual-classes/' + vc.id" [myName]="myName"></app-class-side-panel>
+          </div>
+        </div>
+
       </div>
     </div>
   `,
@@ -234,10 +248,31 @@ interface JitsiTokenResponse {
     .end-countdown-time { font-size: 2.4rem; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; margin-bottom: 4px; }
     @keyframes pulse-end { from { box-shadow: 0 0 0 0 rgba(185,28,28,.6); } to { box-shadow: 0 0 0 10px rgba(185,28,28,0); } }
     .roll-call-reminder { position: sticky; top: 72px; z-index: 5; border-left: 6px solid #b4690e; }
+    .stage { position: relative; background: #000; border-radius: 12px; overflow: hidden; min-height: 320px; }
+    .stage-video { width: 100%; max-height: 72vh; display: block; background: #000; object-fit: contain; }
+    .stage-idle { min-height: 360px; display: flex; flex-direction: column; align-items: center; justify-content: center; color: #fff;
+      background: linear-gradient(135deg, #0b2a6f, #1d4ed8); }
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; background: #1e293b; color: #fff;
+      border-radius: 12px; padding: 8px 10px; margin-top: 8px; }
+    .tool { display: flex; flex-direction: column; align-items: center; gap: 2px; min-width: 64px; border: 0; border-radius: 8px;
+      background: transparent; color: #e2e8f0; padding: 4px 8px; font-size: .72rem; }
+    .tool i { font-size: 1.25rem; }
+    .tool:hover:not(:disabled) { background: rgba(255,255,255,.1); }
+    .tool.on { background: rgba(59,130,246,.35); color: #fff; }
+    .tool.danger { color: #fca5a5; }
+    .tool.end { background: #dc2626; color: #fff; }
+    .tool:disabled { opacity: .5; }
+    .tool.off { color: #fca5a5; }
+    .mic-level { display: inline-block; width: 44px; height: 4px; background: rgba(255,255,255,.2); border-radius: 2px; overflow: hidden; }
+    .mic-level span { display: block; height: 100%; background: #22c55e; transition: width .1s; }
+    .mic-level.dark { width: 90px; height: 8px; background: #e2e8f0; }
+    .hands-bar { background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 10px 12px; margin-top: 8px; }
+    .rec-dot { width: 10px; height: 10px; border-radius: 50%; background: #dc2626; animation: blink 1s infinite; }
+    @keyframes blink { 50% { opacity: .3; } }
   `]
 })
 export class VirtualClassRoomComponent implements OnInit, OnDestroy {
-  @ViewChild('jitsiContainer', { static: false }) jitsiContainer!: ElementRef<HTMLDivElement>;
+  @ViewChild('preview', { static: false }) preview?: ElementRef<HTMLVideoElement>;
 
   vc: VirtualClass | null = null;
   loading = true;
@@ -245,20 +280,26 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   uploading = false;
   uploadSuccess = false;
   uploadError = '';
-  knockingParticipants: { id: string; name: string }[] = [];
   connectedParticipants: { id: string; name: string }[] = [];
+  private participantsPoll: ReturnType<typeof setInterval> | null = null;
+  /** Qui diffuse le cours en ce moment (animateurs : un autre que moi → je regarde le direct). */
+  liveBy: string | null = null;
+  liveByOther = false;
+
+  /** Arrêter, terminer, supprimer : réservé à celui qui diffuse tant que la durée prévue n'est pas atteinte. */
+  /** Nom de la personne connectée (ses messages sont mis en évidence dans le chat). */
+  get myName(): string {
+    const u = this.authService.currentUser;
+    return u ? `${u.firstName} ${u.lastName}`.trim() : '';
+  }
+
+  get canControl(): boolean {
+    return !this.liveByOther || (this.endAt > 0 && Date.now() >= this.endAt);
+  }
   joinNotifications: string[] = [];
-  debugLog: string[] = [];
-  joined = false;
-  showReload = false;
   offline = !navigator.onLine;
-  micMuted = false;
-  private autoReconnects = 0;
-  private micErrorShown = false;
   private readonly wakeLock = new ScreenWakeLock();
   ending = false;
-
-  private joinTimeoutHandle: any;
 
   // Présence : une connexion enregistrée côté serveur, confirmée toutes les 30 s
   private attendanceId: number | null = null;
@@ -277,17 +318,18 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   private studentCallPoll: ReturnType<typeof setInterval> | null = null;
   private answeringCallId: number | null = null;
 
-  private jitsiApi: any;
   private mediaRecorder: MediaRecorder | null = null;
   private recordedChunks: Blob[] = [];
 
-  // Sauvegarde pendant le cours : un morceau envoyé toutes les 20 s, dans l'ordre, renvoyé en cas de coupure
-  private static readonly CHUNK_MS = 20000;
+  // Diffusion et sauvegarde : un morceau toutes les 2 s, dans l'ordre, renvoyé en cas de coupure
+  private static readonly CHUNK_MS = 2000;
   private chunkSeq = 0;
   private chunkQueue: { seq: number; blob: Blob }[] = [];
   private chunkSending = false;
   /** Le serveur n'a pas pu suivre les morceaux : à la fin, la vidéo complète est envoyée d'un coup. */
   private chunkFailed = false;
+  /** Erreurs serveur d'affilée sur l'envoi des morceaux. */
+  private chunkServerErrors = 0;
   private chunkWaiters: (() => void)[] = [];
   lastSavedAt: Date | null = null;
 
@@ -325,7 +367,17 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       next: (data) => {
         this.vc = data;
         this.loading = false;
-        setTimeout(() => this.initJitsi(), 0);
+        // Présence, appels et (professeur) liste des participants dès l'arrivée dans la salle
+        this.joinAttendance();
+        this.startRollCallTimers();
+        this.wakeLock.start();
+        if (this.isTeacher) {
+          this.refreshParticipants();
+          this.refreshLive();
+          this.participantsPoll = setInterval(() => { this.refreshParticipants(); this.refreshLive(); }, 10_000);
+          this.refreshFloor();
+          this.floorTimer = setInterval(() => this.refreshFloor(), 2500);
+        }
         this.startEndTimer();
       },
       error: () => { this.loading = false; }
@@ -350,15 +402,15 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   }
 
   @HostListener('window:offline')
-  onOffline() { this.offline = true; this.log('Connexion internet perdue'); }
+  onOffline() { this.offline = true; }
 
   /** Réseau revenu : si la visio n'a pas tenu le coup, on la relance sans que personne ait à cliquer. */
   @HostListener('window:online')
   onOnline() {
     this.offline = false;
-    this.log('Connexion internet rétablie');
-    if (this.vc && !this.joined) this.reloadConference();
+    this.sendChunks();
   }
+
 
   ngOnDestroy() {
     this.wakeLock.stop();
@@ -367,10 +419,14 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       this.mediaRecorder.stop();
     }
     this.displayStream?.getTracks().forEach(t => t.stop());
-    clearTimeout(this.joinTimeoutHandle);
+    if (this.participantsPoll) clearInterval(this.participantsPoll);
+    if (this.floorTimer) clearInterval(this.floorTimer);
+    if (this.micMeterTimer) clearInterval(this.micMeterTimer);
+    this.stopHostVoice();
+    this.micStream?.getTracks().forEach(t => t.stop());
+    this.cameraStream?.getTracks().forEach(t => t.stop());
     this.stopRollCallTimers();
     this.leaveAttendance();
-    this.jitsiApi?.dispose();
   }
 
   // --- Appel ---
@@ -511,7 +567,7 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
             { context: new HttpContext().set(SILENT_ERRORS, true) }).subscribe({ error: () => {} });
         }, VirtualClassRoomComponent.HEARTBEAT_MS);
       },
-      error: () => this.log('Présence non enregistrée (erreur serveur)')
+      error: () => {}
     });
   }
 
@@ -529,157 +585,31 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
     }
   }
 
-  reloadConference() {
-    this.log('Rechargement manuel de la visioconférence...');
-    this.showReload = false;
-    this.joined = false;
-    clearTimeout(this.joinTimeoutHandle);
-    try { this.jitsiApi?.dispose(); } catch { /* ignore */ }
-    this.jitsiApi = null;
-    this.connectedParticipants = [];
-    this.knockingParticipants = [];
-    setTimeout(() => this.initJitsi(), 100);
-  }
-
-  private micChecked = false;
-
-  private async initJitsi() {
+  /** Professeur : étudiants connectés en ce moment (présence envoyée toutes les 30 s par chacun). */
+  private refreshParticipants() {
     if (!this.vc) return;
-    // Micro vérifié avant d'entrer : explications claires s'il est bloqué (une seule fois par page)
-    if (!this.micChecked) {
-      this.micChecked = true;
-      await checkMicrophone(this.dialogs);
-    }
-    try {
-      this.log('Demande du jeton sécurisé Jitsi...');
-      const jitsi = await firstValueFrom(
-        this.http.get<JitsiTokenResponse>(`/api/virtual-classes/${this.vc.id}/jitsi-token`)
-      );
-      this.log('Jeton obtenu. Chargement de Jitsi...');
-      await loadJitsiScript(jitsi.domain);
-      this.log('Script chargé. Création de la salle "' + jitsi.roomName + '"...');
-      const user = this.authService.currentUser;
-      this.jitsiApi = new JitsiMeetExternalAPI(jitsi.domain, {
-        roomName: jitsi.roomName,
-        jwt: jitsi.token,
-        parentNode: this.jitsiContainer.nativeElement,
-        width: '100%',
-        height: '100%',
-        userInfo: {
-          displayName: jitsi.displayName || (user ? `${user.firstName} ${user.lastName}` : 'Utilisateur')
-        },
-        configOverwrite: {
-          ...RESILIENT_JITSI_CONFIG,
-          // Professeur en HD (720p) ; étudiants en 360p pour que leur son passe même sur une petite connexion.
-          // Le partage d'écran reste net (réglé à part).
-          resolution: this.isTeacher ? 720 : 360,
-          constraints: { video: this.isTeacher
-            ? { height: { ideal: 720, max: 720, min: 240 } }
-            : { height: { ideal: 360, max: 360, min: 180 } } }
+    this.http.get<{ name: string; role: string }[]>(
+      `/api/virtual-classes/${this.vc.id}/participants`, { context: new HttpContext().set(SILENT_ERRORS, true) }).subscribe({
+      next: list => {
+        const before = new Set(this.connectedParticipants.map(p => p.id));
+        this.connectedParticipants = (list || []).filter(p => p.name !== this.myName).map(p => ({ id: p.name, name: p.name }));
+        if (before.size || this.participantsLoaded) {
+          this.connectedParticipants.filter(p => !before.has(p.id)).forEach(p => this.notifyJoin(p.name));
         }
-      });
-
-      // Si l'embed reste bloqué sur l'écran de pré-connexion de meet.jit.si
-      // (videoConferenceJoined jamais déclenché), on propose un bouton pour
-      // recharger l'iframe, qui résout parfois le blocage.
-      this.showReload = false;
-      clearTimeout(this.joinTimeoutHandle);
-      this.joinTimeoutHandle = setTimeout(() => {
-        if (!this.joined) {
-          this.log('Toujours pas connecté après 8s, affichage du bouton de rechargement.');
-          this.showReload = true;
-        }
-      }, 8000);
-
-      this.jitsiApi.addListener('videoConferenceJoined', (event: any) => {
-        this.joined = true;
-        this.showReload = false;
-        this.autoReconnects = 0;
-        clearTimeout(this.joinTimeoutHandle);
-        this.wakeLock.start();
-        this.jitsiApi?.isAudioMuted?.().then((m: boolean) => this.micMuted = !!m).catch(() => {});
-        this.log('videoConferenceJoined : ' + (event?.displayName || '') + ' (id=' + event?.id + ')');
-        this.joinAttendance();
-        this.startRollCallTimers();
-        // Récupère les participants déjà présents dans le salon au moment
-        // où le professeur ouvre la page (ex: étudiants connectés avant lui).
-        const existing = this.jitsiApi.getParticipantsInfo?.() || [];
-        this.log('Participants déjà présents : ' + existing.length);
-        for (const p of existing) {
-          this.addParticipant(p.participantId, p.displayName);
-        }
-      });
-
-      this.jitsiApi.addListener('videoConferenceLeft', () => {
-        this.log('videoConferenceLeft');
-        this.leaveAttendance();
-      });
-
-      this.jitsiApi.addListener('participantRoleChanged', (event: any) => {
-        this.log('participantRoleChanged : id=' + event?.id + ' role=' + event?.role);
-      });
-
-      // Liste des participants connectés, affichée côté professeur.
-      this.jitsiApi.addListener('participantJoined', (event: any) => {
-        this.log('participantJoined : ' + (event?.displayName || event?.id));
-        this.addParticipant(event?.id, event?.displayName);
-        this.knockingParticipants = this.knockingParticipants.filter(p => p.id !== event?.id);
-        if (this.isTeacher && event?.displayName) {
-          this.notifyJoin(event.displayName);
-        }
-      });
-      this.jitsiApi.addListener('participantLeft', (event: any) => {
-        this.log('participantLeft : ' + event?.id);
-        this.connectedParticipants = this.connectedParticipants.filter(p => p.id !== event?.id);
-      });
-
-      // Le professeur partage son écran : on lui propose d'enregistrer le cours
-      this.jitsiApi.addListener('screenSharingStatusChanged', (event: any) => {
-        this.log('screenSharingStatusChanged : ' + event?.on);
-        this.screenSharing = !!event?.on;
-        // Le professeur partage son écran : l'enregistrement du cours se lance automatiquement
-        if (event?.on && this.isTeacher && !this.recording && !this.uploading) this.autoRecord();
-      });
-
-      this.jitsiApi.addListener('audioMuteStatusChanged', (e: any) => { this.micMuted = !!e?.muted; });
-      this.jitsiApi.addListener('micError', (e: any) => {
-        this.log('micError : ' + (e?.type || '') + ' ' + (e?.message || ''));
-        if (this.micErrorShown) return;
-        this.micErrorShown = true;
-        explainMicError(this.dialogs, e?.type || '');
-      });
-      // Coupure grave de la visio (réseau, serveur) : relance automatique (l'enregistrement continue à part)
-      this.jitsiApi.addListener('errorOccurred', (e: any) => {
-        this.log('errorOccurred : ' + (e?.error?.name || '') + (e?.error?.isFatal ? ' (fatale)' : ''));
-        if (!e?.error?.isFatal) return;
-        this.joined = false;
-        if (this.autoReconnects < 3 && navigator.onLine) {
-          this.autoReconnects++;
-          setTimeout(() => this.reloadConference(), 2000);
-        } else {
-          this.showReload = true;
-        }
-      });
-
-      this.jitsiApi.addListener('readyToClose', () => {
-        this.log('readyToClose (la session a été quittée côté Jitsi)');
-      });
-    } catch (e: any) {
-      const detail = e?.error?.message || e?.message || 'Erreur inconnue';
-      this.log('ERREUR : ' + detail);
-      this.uploadError = `Impossible de charger la visioconférence : ${detail}`;
-    }
+        this.participantsLoaded = true;
+      },
+      error: () => {}
+    });
   }
+  private participantsLoaded = false;
 
-  private log(message: string) {
-    const time = new Date().toLocaleTimeString();
-    this.debugLog.push(`[${time}] ${message}`);
-  }
-
-  private addParticipant(id: string, name: string) {
-    if (id && !this.connectedParticipants.some(p => p.id === id)) {
-      this.connectedParticipants.push({ id, name: name || 'Participant' });
-    }
+  private refreshLive() {
+    if (!this.vc) return;
+    this.http.get<{ by: string | null; byOther: boolean }>(`/api/virtual-classes/${this.vc.id}/live`,
+      { context: new HttpContext().set(SILENT_ERRORS, true) }).subscribe({
+      next: r => { this.liveBy = r.by; this.liveByOther = !this.recording && !!r.byOther; },
+      error: () => {}
+    });
   }
 
   private notifyJoin(name: string) {
@@ -689,20 +619,236 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
     }, 5000);
   }
 
+  private cameraStream: MediaStream | null = null;
+
+  // ── Micro du professeur et prise de parole des étudiants ─────────────────
+  micOn = true;
+  micLevel = 0;
+  private micMeterTimer: ReturnType<typeof setInterval> | null = null;
+  private recordingDest: MediaStreamAudioDestinationNode | null = null;
+  /** Étudiant (cette page) en train de parler : son direct est coupé. */
+  studentSpeaking = false;
+  hands: { key: string; name: string; raisedAt: number }[] = [];
+  speaker: { key: string; name: string } | null = null;
+  floorCanManage = false;
+  showHands = false;
+  voiceReady = false;
+  speakerLevel = 0;
+  private floorTimer: ReturnType<typeof setInterval> | null = null;
+  private hostVoice: VoiceLink | null = null;
+  private hostVoiceMic: MediaStream | null = null;
+  private lastHandCount = 0;
+
+  readonly studentVoiceUrl = () => voiceSocketUrl(this.vc!.id, { token: this.authService.getToken() || '' });
+
+  toggleMic() {
+    this.micOn = !this.micOn;
+    this.micStream?.getAudioTracks().forEach(t => t.enabled = this.micOn);
+    this.dialogs.toast(this.micOn ? 'Micro activé : les étudiants vous entendent.' : 'Micro coupé : les étudiants ne vous entendent plus.',
+      this.micOn ? 'success' : 'warning');
+  }
+
+  /** Niveau du micro (barre verte) pour vérifier que la voix passe. */
+  private startMicMeter() {
+    if (this.micMeterTimer) clearInterval(this.micMeterTimer);
+    const ctx = this.recordingAudioCtx;
+    if (!ctx || !this.micStream) return;
+    const an = ctx.createAnalyser();
+    an.fftSize = 512;
+    ctx.createMediaStreamSource(this.micStream).connect(an);
+    const data = new Uint8Array(an.fftSize);
+    this.micMeterTimer = setInterval(() => {
+      an.getByteTimeDomainData(data);
+      let peak = 0;
+      for (const v of data) peak = Math.max(peak, Math.abs(v - 128) / 128);
+      this.micLevel = Math.min(1, peak * 1.5);
+      if (this.hostVoice) this.speakerLevel = Math.min(1, this.hostVoice.remoteLevel * 1.5);
+    }, 100);
+  }
+
+  /** Mains levées et prise de parole (animateurs), toutes les 2,5 s. */
+  private refreshFloor() {
+    if (!this.vc) return;
+    this.http.get<{ hands: { key: string; name: string; raisedAt: number }[]; speaker: { key: string; name: string } | null; canManage: boolean }>(
+      `/api/virtual-classes/${this.vc.id}/floor`, { context: new HttpContext().set(SILENT_ERRORS, true) }).subscribe({
+      next: f => {
+        this.floorCanManage = f.canManage;
+        this.hands = f.hands || [];
+        if (this.hands.length > this.lastHandCount && f.canManage) {
+          this.beep();
+          this.dialogs.toast(`${this.hands[this.hands.length - 1].name} lève la main.`, 'info', 5000);
+        }
+        this.lastHandCount = this.hands.length;
+        const changed = (f.speaker?.key || null) !== (this.speaker?.key || null);
+        this.speaker = f.speaker;
+        if (changed) {
+          this.stopHostVoice();
+          if (f.speaker && f.canManage) this.startHostVoice();
+        }
+      },
+      error: () => {}
+    });
+  }
+
+  grantFloor(key: string) {
+    if (!this.vc) return;
+    this.http.post(`/api/virtual-classes/${this.vc.id}/floor`, {}, { params: { key } }).subscribe({
+      next: () => this.refreshFloor(),
+      error: () => this.refreshFloor()
+    });
+  }
+
+  revokeFloor() {
+    if (!this.vc) return;
+    this.http.delete(`/api/virtual-classes/${this.vc.id}/floor`).subscribe({ next: () => this.refreshFloor(), error: () => {} });
+  }
+
   /**
-   * @param auto lancé seul au partage d'écran : un échec (le navigateur exige un clic) reste silencieux
+   * Canal audio avec l'étudiant qui a la parole : sa voix est jouée ici et ajoutée au cours diffusé
+   * (toute la classe l'entend, elle est enregistrée) ; votre micro lui est envoyé en direct.
+   */
+  private async startHostVoice() {
+    if (!this.vc || this.hostVoice) return;
+    const ctx = this.recording ? this.recordingAudioCtx : null;
+    const outputs: AudioNode[] = ctx ? [ctx.destination, ...(this.recordingDest ? [this.recordingDest] : [])] : [];
+    const link = new VoiceLink(voiceSocketUrl(this.vc.id, { token: this.authService.getToken() || '' }), ctx || undefined,
+      outputs.length ? outputs : undefined);
+    this.hostVoice = link;
+    this.voiceReady = false;
+    try {
+      await link.open();
+      let mic = this.micStream;
+      if (!mic) {
+        mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+        this.hostVoiceMic = mic;
+      }
+      if (this.hostVoice === link) {
+        link.sendFrom(mic);
+        this.voiceReady = true;
+        if (!this.micMeterTimer) this.startMicMeter();
+      }
+    } catch {
+      if (this.hostVoice === link) this.dialogs.toast("Le canal audio avec l'étudiant n'a pas pu s'ouvrir. Réessayez de lui donner la parole.", 'danger', 6000);
+    }
+  }
+
+  private stopHostVoice() {
+    this.hostVoice?.close();
+    this.hostVoice = null;
+    this.hostVoiceMic?.getTracks().forEach(t => t.stop());
+    this.hostVoiceMic = null;
+    this.voiceReady = false;
+    this.speakerLevel = 0;
+  }
+
+  /** Source diffusée en ce moment (écran ou caméra). */
+  broadcastSource: 'screen' | 'camera' = 'screen';
+  switchingSource = false;
+
+  /**
+   * Demande l'écran ou la caméra au navigateur. Toujours en tout premier après le clic : Chrome n'autorise
+   * le partage d'écran que juste après un geste de l'utilisateur.
+   */
+  private acquireSource(source: 'screen' | 'camera'): Promise<MediaStream> {
+    return source === 'camera'
+      ? navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 25, max: 30 } }, audio: false })
+      // HD 720p, 15 images/s : texte de l'écran partagé net
+      : (navigator.mediaDevices as any).getDisplayMedia({
+          video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 15, max: 15 } },
+          audio: true
+        });
+  }
+
+  private sourceError(source: 'screen' | 'camera', e: any): string {
+    if (source === 'camera') {
+      return "Impossible d'utiliser la caméra (autorisation refusée ou caméra déjà utilisée par une autre application).";
+    }
+    return e?.name === 'NotAllowedError'
+      ? "Partage d'écran annulé ou refusé. Cliquez à nouveau sur « Diffuser mon écran » et choisissez un écran ou une fenêtre."
+      : "Ce navigateur ne permet pas de partager l'écran. Utilisez Google Chrome ou Microsoft Edge sur ordinateur.";
+  }
+
+  /** Professeur : lance le cours en direct depuis son écran ou sa caméra (micro vérifié ensuite). */
+  async startBroadcast(source: 'screen' | 'camera') {
+    if (this.recording || this.uploading) return;
+    this.uploadError = '';
+    let stream: MediaStream;
+    try {
+      stream = await this.acquireSource(source);
+    } catch (e: any) {
+      this.uploadError = this.sourceError(source, e);
+      return;
+    }
+    const micOk = await checkMicrophone(this.dialogs);
+    if (!micOk) {
+      const go = await this.dialogs.confirm({
+        title: 'Diffuser sans micro ?',
+        message: 'Votre micro ne fonctionne pas : les étudiants verront le cours mais ne vous entendront pas.',
+        icon: 'bi-mic-mute', tone: 'warning', confirmText: 'Diffuser quand même', cancelText: 'Annuler'
+      });
+      if (!go) { stream.getTracks().forEach(t => t.stop()); return; }
+    }
+    await this.startRecording(stream, source);
+  }
+
+  /**
+   * Pendant le direct : passer de la caméra à l'écran (ou l'inverse). La diffusion repart sur la nouvelle source
+   * (10 à 20 s de coupure pour les étudiants) ; les deux parties sont réunies dans l'enregistrement du cours.
+   */
+  async switchSource(source: 'screen' | 'camera') {
+    if (!this.recording || this.switchingSource) return;
+    let stream: MediaStream;
+    try {
+      stream = await this.acquireSource(source);
+    } catch (e: any) {
+      this.dialogs.toast(this.sourceError(source, e), 'danger', 6000);
+      return;
+    }
+    this.switchingSource = true;
+    try {
+      await this.stopQuietly();
+      await this.waitForChunks(20_000);
+      await this.startRecording(stream, source);
+    } finally {
+      this.switchingSource = false;
+    }
+  }
+
+  /** Arrête l'enregistrement en cours sans le clore côté serveur (changement de source). */
+  private stopQuietly(): Promise<void> {
+    return new Promise(resolve => {
+      const rec = this.mediaRecorder;
+      this.displayStream?.getVideoTracks().forEach(t => t.onended = null);
+      const release = () => {
+        this.displayStream?.getTracks().forEach(t => t.stop());
+        this.micStream?.getTracks().forEach(t => t.stop());
+        this.micStream = null;
+        this.recordingAudioCtx?.close();
+        this.recordingAudioCtx = null;
+        this.recording = false;
+        resolve();
+      };
+      if (rec && rec.state !== 'inactive') {
+        rec.onstop = release;   // le dernier morceau (ondataavailable) part avant onstop
+        rec.stop();
+      } else {
+        release();
+      }
+    });
+  }
+
+  /**
+   * @param stream écran ou caméra déjà obtenus (juste après le clic)
    * @return true si l'enregistrement a démarré
    */
-  async startRecording(auto = false): Promise<boolean> {
+  async startRecording(stream: MediaStream, source: 'screen' | 'camera' = 'screen'): Promise<boolean> {
     this.uploadError = '';
     this.uploadSuccess = false;
+    this.broadcastSource = source;
     try {
-      // 1. Capturer l'écran (+ audio système si l'utilisateur l'autorise)
-      this.displayStream = await (navigator.mediaDevices as any).getDisplayMedia({
-        // HD 720p, 15 images/s : texte de l'écran partagé net à la relecture
-        video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 15, max: 15 } },
-        audio: true
-      });
+      // 1. Écran (+ audio système si l'utilisateur l'a autorisé) ou caméra, déjà obtenus après le clic
+      this.displayStream = stream;
 
       // Un seul enregistrement à la fois par séance (professeur, admin, DR, DG…) : on réserve avant de commencer
       try {
@@ -730,6 +876,7 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       // 3. Mixer audio système + micro via AudioContext
       this.recordingAudioCtx = new AudioContext();
       const dest = this.recordingAudioCtx.createMediaStreamDestination();
+      this.recordingDest = dest;
 
       const display = this.displayStream!;
       const audioCtx = this.recordingAudioCtx!;
@@ -743,10 +890,15 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       if (this.micStream && this.micStream.getAudioTracks().length > 0) {
         const micSource = audioCtx.createMediaStreamSource(this.micStream);
         micSource.connect(dest);
+        this.micStream.getAudioTracks().forEach(t => t.enabled = this.micOn);
       }
 
-      // Écran partagé (texte, diapositives) : le navigateur privilégie la netteté plutôt que la fluidité
-      display.getVideoTracks().forEach(t => { try { (t as any).contentHint = 'detail'; } catch { /* non supporté */ } });
+      // Écran partagé (texte, diapositives) : netteté ; caméra : fluidité
+      display.getVideoTracks().forEach(t => { try { (t as any).contentHint = source === 'camera' ? 'motion' : 'detail'; } catch { /* non supporté */ } });
+      if (this.preview) {
+        this.preview.nativeElement.srcObject = new MediaStream(display.getVideoTracks());
+        this.preview.nativeElement.play().catch(() => {});
+      }
 
       // 4. Stream final : vidéo écran + audio mixé
       const combined = new MediaStream([
@@ -776,18 +928,22 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
         this.sendChunks();
       };
       this.mediaRecorder.onstop = () => this.finishRecording();
-      // Partage d'écran arrêté depuis le navigateur : l'enregistrement s'arrête et est sauvegardé
+      // Partage d'écran arrêté depuis le navigateur : la diffusion s'arrête et le cours est sauvegardé
       display.getVideoTracks()[0].onended = () => {
         if (!this.recording) return;
         this.stopRecording(saved => this.announceSaved(saved,
-          "Le partage d'écran a été arrêté, donc l'enregistrement aussi. "));
+          "Le partage d'écran a été arrêté, donc la diffusion aussi. "));
       };
-      // Un morceau toutes les 20 s : le cours est sauvegardé au fur et à mesure
+      // Un morceau toutes les 2 s : diffusé en direct et sauvegardé au fur et à mesure
       this.mediaRecorder.start(VirtualClassRoomComponent.CHUNK_MS);
       this.recording = true;
+      this.startMicMeter();
+      // Un étudiant avait la parole (changement de source) : son canal est rebranché sur la nouvelle diffusion
+      if (this.speaker && this.floorCanManage) { this.stopHostVoice(); this.startHostVoice(); }
       return true;
     } catch (e) {
-      if (!auto) this.uploadError = "Impossible de démarrer l'enregistrement (autorisation refusée).";
+      this.displayStream?.getTracks().forEach(t => t.stop());
+      this.uploadError = "La diffusion n'a pas pu démarrer. Rechargez la page puis réessayez.";
       return false;
     }
   }
@@ -795,42 +951,8 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   /** Appelé une fois l'enregistrement arrêté ET sauvegardé (true) ou non (false). */
   private stopCallback: ((saved: boolean) => void) | null = null;
 
-  /** Écran du professeur partagé dans la visio (événement Jitsi). */
-  private screenSharing = false;
   /** Le cours est déjà enregistré par quelqu'un d'autre (professeur sur un autre appareil, admin…). */
   private recordingConflict = false;
-  private offeringRecording = false;
-
-  /**
-   * Partage d'écran démarré : l'enregistrement du cours entier se lance automatiquement et continue
-   * jusqu'à la fin de la séance. Le navigateur exige que le professeur choisisse lui-même l'écran à filmer :
-   * on tente d'abord sans rien demander, puis, si le navigateur veut un clic, une fenêtre obligatoire
-   * (sans « Non ») le lui demande, jusqu'à 3 fois.
-   */
-  private async autoRecord() {
-    if (this.offeringRecording || this.recording || this.uploading) return;
-    this.offeringRecording = true;
-    this.recordingConflict = false;
-    try {
-      if (await this.startRecording(true)) return;
-      for (let attempt = 0; attempt < 3 && this.screenSharing && !this.recording && !this.recordingConflict; attempt++) {
-        await this.dialogs.alert({
-          title: 'Enregistrement du cours',
-          message: "Vous partagez votre écran : le cours doit être enregistré.\n\n"
-            + "Cliquez ci-dessous, puis choisissez le même écran (ou la même fenêtre) "
-            + "et cochez « Partager l'audio » s'il est proposé.",
-          icon: 'bi-record-circle', tone: 'danger', confirmText: "Lancer l'enregistrement"
-        });
-        if (!this.screenSharing || this.recording) break;
-        if (await this.startRecording(true)) break;
-      }
-      if (!this.recording && !this.recordingConflict && this.screenSharing) {
-        this.uploadError = "Le cours n'est pas enregistré : cliquez sur « Enregistrer » pour le lancer.";
-      }
-    } finally {
-      this.offeringRecording = false;
-    }
-  }
 
   /** Quelque chose a été enregistré dans cette séance (en cours, sauvegardé, ou déjà sur le serveur). */
   get hasSomethingRecorded(): boolean {
@@ -914,6 +1036,7 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
 
   stopRecording(onStopped?: (saved: boolean) => void) {
     this.stopCallback = onStopped || null;
+    if (this.preview) this.preview.nativeElement.srcObject = null;
     if (this.mediaRecorder && this.mediaRecorder.state !== 'inactive') {
       // stop() est asynchrone : onstop (qui termine la sauvegarde) arrive après le dernier morceau
       this.mediaRecorder.stop();
@@ -946,11 +1069,14 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       next: () => {
         this.chunkQueue.shift();
         this.chunkSending = false;
+        this.chunkServerErrors = 0;
         this.lastSavedAt = new Date();
         this.sendChunks();
       },
       error: (e) => {
         this.chunkSending = false;
+        // Erreur du serveur qui se répète (pas une coupure réseau) : inutile d'insister indéfiniment
+        if (e?.status >= 500 && ++this.chunkServerErrors >= 10) e = { status: 409 };
         if (e?.status === 409 || e?.status === 403 || e?.status === 404) {
           // Le serveur a perdu le fil : la vidéo complète sera envoyée à la fin
           this.chunkFailed = true;
@@ -1035,7 +1161,7 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       this.unsentRecording = blob;
       this.unsentThumbnail = thumbnail;
       this.uploadError = this.chunkQueue.length && !this.chunkFailed
-        ? `La fin de l'enregistrement n'est pas encore envoyée (${this.chunkQueue.length} morceau(x) de 20 s) : connexion trop faible. `
+        ? `La fin de l'enregistrement n'est pas encore envoyée (${this.chunkQueue.length} morceau(x) de 2 s) : connexion trop faible. `
           + "Ce qui a déjà été envoyé est sauvegardé sur la plateforme. Ne fermez pas cette page, cliquez sur « Réessayer l'envoi »."
         : "L'enregistrement n'a pas pu être envoyé (connexion trop faible). Ne fermez pas cette page : "
           + "cliquez sur « Réessayer l'envoi », ou téléchargez une copie sur cet ordinateur.";

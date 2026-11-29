@@ -1,4 +1,4 @@
-import { Component, ElementRef, HostListener, OnDestroy, OnInit, ViewChild } from '@angular/core';
+import { Component, HostListener, OnDestroy, OnInit } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
@@ -6,13 +6,13 @@ import { HttpClient, HttpContext, HttpParams } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
 import { SILENT_ERRORS } from '../../core/interceptors/error.interceptor';
 import { DialogService } from '../../core/services/dialog.service';
-import { checkMicrophone, explainMicError, loadJitsiScript, RESILIENT_JITSI_CONFIG, ScreenWakeLock } from './microphone-check';
+import { ScreenWakeLock } from './microphone-check';
+import { LivePlayerComponent } from './live-player.component';
+import { ClassSidePanelComponent } from './class-side-panel.component';
+import { StudentFloorComponent } from './student-floor.component';
+import { voiceSocketUrl } from './voice-link';
 import { AuthService } from '../../core/services/auth.service';
 
-declare const JitsiMeetExternalAPI: any;
-
-/** Reconnexions automatiques tentées après une coupure, avant de laisser le bouton à l'étudiant. */
-const MAX_AUTO_RECONNECT = 3;
 
 interface InviteInfo {
   title: string; description: string | null; scheduledAt: string | null; durationMinutes: number | null;
@@ -20,9 +20,11 @@ interface InviteInfo {
   canJoin: boolean; message: string | null;
   /** Le visiteur connecté anime la séance (professeur ou admin) : il entre dans la salle complète. */
   hostClassId: number | null;
+  /** Numéro de la séance (canal audio de la prise de parole). */
+  classId: number;
 }
 
-interface JoinResponse { token: string; domain: string; roomName: string; displayName: string; attendanceId: number; }
+interface JoinResponse { displayName: string; attendanceId: number; }
 
 const SESSION_KEY = 'itecom-guest-session';
 const NAME_KEY = 'itecom-guest-name';
@@ -34,7 +36,7 @@ const NAME_KEY = 'itecom-guest-name';
 @Component({
   selector: 'app-virtual-class-guest',
   standalone: true,
-  imports: [CommonModule, FormsModule, RouterLink],
+  imports: [CommonModule, FormsModule, RouterLink, LivePlayerComponent, ClassSidePanelComponent, StudentFloorComponent],
   template: `
     <div class="guest-page">
       <header class="guest-header">
@@ -83,7 +85,7 @@ const NAME_KEY = 'itecom-guest-name';
               <span *ngIf="joining" class="spinner-border spinner-border-sm me-2"></span>
               <i *ngIf="!joining" class="bi bi-camera-video-fill me-2"></i>Rejoindre la classe
             </button>
-            <p class="small text-muted mb-0">Autorisez la caméra et le micro quand le navigateur le demande. Aucun compte n'est nécessaire.</p>
+            <p class="small text-muted mb-0">Aucun compte n'est nécessaire. Gardez cette page ouverte pendant tout le cours.</p>
           </form>
 
           <p *ngIf="!auth.isAuthenticated" class="small text-muted mt-4 mb-0 pt-3 border-top">
@@ -102,32 +104,18 @@ const NAME_KEY = 'itecom-guest-name';
           </div>
           <div *ngIf="offline" class="alert alert-danger small py-2 d-flex gap-2" role="alert">
             <i class="bi bi-wifi-off"></i>
-            <span>Connexion internet perdue. Restez sur cette page : vous serez reconnecté(e) automatiquement dès le retour du réseau.</span>
+            <span>Connexion internet perdue. Restez sur cette page : le cours reprend automatiquement dès le retour du réseau.</span>
           </div>
-          <div *ngIf="!offline && reconnecting" class="alert alert-warning small py-2 d-flex gap-2" role="status">
-            <span class="spinner-border spinner-border-sm"></span><span>Reconnexion à la séance…</span>
+          <div class="row g-3">
+            <div class="col-lg-8 col-xl-9">
+              <app-live-player [statusUrl]="base + '/live'" [forceMute]="speaking"></app-live-player>
+              <app-student-floor [apiBase]="base" [session]="sessionId" [voiceUrl]="voiceUrl"
+                                 (speakingChange)="speaking = $event"></app-student-floor>
+            </div>
+            <div class="col-lg-4 col-xl-3">
+              <app-class-side-panel [apiBase]="base" [session]="sessionId" [myName]="displayName"></app-class-side-panel>
+            </div>
           </div>
-          <div *ngIf="!joinedConference && !offline && !reconnecting" class="alert alert-info small py-2 d-flex flex-wrap align-items-center gap-2">
-            <span class="flex-grow-1">Si une fenêtre « Rejoindre la réunion » s'affiche dans la vidéo, cliquez dessus pour entrer.</span>
-            <button *ngIf="showReload" class="btn btn-sm btn-outline-primary" (click)="reconnect()">
-              <i class="bi bi-arrow-clockwise me-1"></i>Ça ne charge pas ? Recharger la visio
-            </button>
-          </div>
-          <div *ngIf="error && !joinedConference && !reconnecting" class="alert alert-danger small py-2">{{ error }}</div>
-          <div *ngIf="joinedConference && micMuted" class="alert alert-secondary small py-2 d-flex gap-2" role="status">
-            <i class="bi bi-mic-mute-fill text-danger"></i>
-            <span>Votre micro est coupé. Pour parler, touchez le bouton <strong>micro</strong> en bas de la vidéo.</span>
-          </div>
-          <details class="small text-muted mb-2 mic-help">
-            <summary><i class="bi bi-mic me-1"></i>On ne vous entend pas ?</summary>
-            <ul class="mb-0 mt-1 ps-3">
-              <li>Gardez l'écran allumé et cette page ouverte : en veille ou dans une autre application, le téléphone coupe le micro.</li>
-              <li>Vérifiez le micro choisi : flèche <strong>^</strong> à côté du bouton micro, en bas de la vidéo.</li>
-              <li>Après un appel WhatsApp ou téléphonique, rechargez la page.</li>
-              <li>Connexion faible : coupez votre caméra, le son passera mieux.</li>
-            </ul>
-          </details>
-          <div #jitsiContainer class="guest-video shadow-sm"></div>
         </div>
 
         <div *ngIf="left" class="guest-card text-center">
@@ -145,12 +133,10 @@ const NAME_KEY = 'itecom-guest-name';
     .guest-card { max-width: 560px; margin: 32px auto 0; background: #fff; border-radius: 16px; padding: 28px;
       box-shadow: 0 4px 18px rgba(15, 23, 42, .08); }
     .guest-room { padding: 16px; }
-    .guest-video { width: 100%; height: calc(100vh - 150px); min-height: 360px; border-radius: 12px; overflow: hidden; background: #111; }
     @media (max-width: 576px) { .guest-card { margin: 16px; padding: 20px; } .guest-room { padding: 8px; } }
   `]
 })
 export class VirtualClassGuestComponent implements OnInit, OnDestroy {
-  @ViewChild('jitsiContainer') jitsiContainer?: ElementRef<HTMLDivElement>;
 
   token = '';
   info: InviteInfo | null = null;
@@ -160,22 +146,13 @@ export class VirtualClassGuestComponent implements OnInit, OnDestroy {
   joining = false;
   error = '';
   inRoom = false;
-  joinedConference = false;
-  showReload = false;
   offline = !navigator.onLine;
-  reconnecting = false;
-  micMuted = false;
-  private micChecked = false;
-  private autoReconnects = 0;
-  private micErrorShown = false;
-  private joinTimeout: ReturnType<typeof setTimeout> | null = null;
   private readonly wakeLock = new ScreenWakeLock();
   left = false;
   displayName = '';
 
   private session = '';
   private attendanceId: number | null = null;
-  private jitsiApi: any;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private waitPoll: ReturnType<typeof setInterval> | null = null;
   private rollCallPoll: ReturnType<typeof setInterval> | null = null;
@@ -202,18 +179,20 @@ export class VirtualClassGuestComponent implements OnInit, OnDestroy {
   @HostListener('window:offline')
   onOffline() { this.offline = true; }
 
-  /** Réseau revenu : si la visio n'a pas tenu le coup, on y retourne sans que l'étudiant ait à cliquer. */
   @HostListener('window:online')
-  onOnline() {
-    this.offline = false;
-    if (this.inRoom && !this.joinedConference) this.reconnect();
-  }
+  onOnline() { this.offline = false; }
 
   ngOnDestroy() {
     this.teardown();
   }
 
-  private get base(): string { return `/api/public/virtual-classes/invite/${encodeURIComponent(this.token)}`; }
+  get sessionId(): string { return this.session; }
+
+  /** L'invité parle au professeur : son direct (décalé) est coupé pour éviter l'écho. */
+  speaking = false;
+  readonly voiceUrl = () => voiceSocketUrl(this.info?.classId ?? 0, { invite: this.token, session: this.session });
+
+  get base(): string { return `/api/public/virtual-classes/invite/${encodeURIComponent(this.token)}`; }
   private get sessionParams(): HttpParams { return new HttpParams().set('session', this.session); }
 
   private loadInfo() {
@@ -247,11 +226,6 @@ export class VirtualClassGuestComponent implements OnInit, OnDestroy {
     if (!this.info || this.joining) return;
     this.joining = true;
     this.error = '';
-    // Micro vérifié avant d'entrer : explications claires s'il est bloqué (une seule fois par page)
-    if (!this.micChecked) {
-      this.micChecked = true;
-      await checkMicrophone(this.dialogs);
-    }
     if (this.info.shared) this.writeStorage(NAME_KEY, this.name.trim());
     try {
       const res = await firstValueFrom(this.http.post<JoinResponse>(`${this.base}/join`,
@@ -262,7 +236,6 @@ export class VirtualClassGuestComponent implements OnInit, OnDestroy {
       this.left = false;
       this.joining = false;
       this.wakeLock.start();
-      setTimeout(() => this.startConference(res), 0);
       this.heartbeat = setInterval(() => {
         if (!this.attendanceId) return;
         this.http.post(`${this.base}/attendance/${this.attendanceId}/heartbeat`, {},
@@ -275,25 +248,14 @@ export class VirtualClassGuestComponent implements OnInit, OnDestroy {
       this.rollCallPoll = setInterval(() => this.checkRollCall(), 15_000);
     } catch (e: any) {
       this.joining = false;
-      this.reconnecting = false;
       this.error = e?.error?.message || (e?.status === 0 || !navigator.onLine
         ? 'Pas de connexion internet. Vérifiez votre réseau (données mobiles ou Wi-Fi) puis réessayez.'
         : 'Impossible de rejoindre la séance. Vérifiez votre connexion puis réessayez.');
       if (e?.status === 409) this.refreshInfo();
-      // Échec pendant une reconnexion : on reste sur la salle avec le bouton pour réessayer
-      if (this.inRoom) this.showReload = true;
     }
   }
 
-  rejoin() { this.autoReconnects = 0; this.join(); }
-
-  /** Visio bloquée ou coupée : on quitte proprement et on rentre avec un jeton neuf. */
-  reconnect() {
-    if (this.joining) return;
-    this.teardown();
-    this.reconnecting = true;
-    this.join();
-  }
+  rejoin() { this.join(); }
 
   private replaced(message?: string) {
     this.attendanceId = null;
@@ -315,68 +277,6 @@ export class VirtualClassGuestComponent implements OnInit, OnDestroy {
     this.sendLeave();
     this.stopTimers();
     this.wakeLock.stop();
-    if (this.joinTimeout) { clearTimeout(this.joinTimeout); this.joinTimeout = null; }
-    try { this.jitsiApi?.dispose(); } catch { /* déjà fermé */ }
-    this.jitsiApi = null;
-    this.joinedConference = false;
-    this.showReload = false;
-    this.micMuted = false;
-  }
-
-  private async startConference(res: JoinResponse) {
-    try {
-      await loadJitsiScript(res.domain);
-      if (!this.jitsiContainer || !this.inRoom) return;
-      this.jitsiApi = new JitsiMeetExternalAPI(res.domain, {
-        roomName: res.roomName,
-        jwt: res.token,
-        parentNode: this.jitsiContainer.nativeElement,
-        width: '100%',
-        height: '100%',
-        userInfo: { displayName: res.displayName },
-        configOverwrite: {
-          ...RESILIENT_JITSI_CONFIG,
-          // Caméra des participants en 360p : sur une petite connexion, la vidéo HD étouffait le son.
-          // Le partage d'écran reste net (réglé à part).
-          resolution: 360,
-          constraints: { video: { height: { ideal: 360, max: 360, min: 180 } } }
-        }
-      });
-      // Visio toujours pas ouverte après 15 s (connexion lente, fenêtre bloquée) : bouton pour recharger
-      this.joinTimeout = setTimeout(() => { if (!this.joinedConference) this.showReload = true; }, 15_000);
-      this.jitsiApi.addListener('videoConferenceJoined', () => {
-        this.joinedConference = true;
-        this.reconnecting = false;
-        this.showReload = false;
-        this.autoReconnects = 0;
-        this.jitsiApi?.isAudioMuted?.().then((m: boolean) => this.micMuted = !!m).catch(() => {});
-      });
-      this.jitsiApi.addListener('audioMuteStatusChanged', (e: any) => { this.micMuted = !!e?.muted; });
-      this.jitsiApi.addListener('micError', (e: any) => {
-        if (this.micErrorShown) return;
-        this.micErrorShown = true;
-        explainMicError(this.dialogs, e?.type || '');
-      });
-      // Coupure grave de la visio (réseau, serveur) : reconnexion automatique, puis bouton
-      this.jitsiApi.addListener('errorOccurred', (e: any) => {
-        if (!e?.error?.isFatal || !this.inRoom) return;
-        if (this.autoReconnects < MAX_AUTO_RECONNECT && navigator.onLine) {
-          this.autoReconnects++;
-          setTimeout(() => this.reconnect(), 2000);
-        } else {
-          this.joinedConference = false;
-          this.showReload = true;
-        }
-      });
-      this.jitsiApi.addListener('readyToClose', () => this.leave());
-    } catch {
-      // Visio introuvable même après plusieurs essais : on libère la présence et on laisse réessayer
-      this.teardown();
-      this.inRoom = false;
-      this.reconnecting = false;
-      this.error = 'La visioconférence n\'a pas pu se charger (connexion trop faible ou coupée). '
-        + 'Vérifiez votre réseau puis cliquez sur « Rejoindre la classe ».';
-    }
   }
 
   /** Appel du professeur : « Je suis présent ». */

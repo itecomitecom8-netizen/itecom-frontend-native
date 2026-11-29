@@ -2,6 +2,11 @@ import { Component, OnInit } from '@angular/core';
 import { PaginatePipe, PaginationComponent, Pager } from '../../shared/components/pagination.component';
 import { CommonModule } from '@angular/common';
 import { pickVideoUrl } from '../../core/utils/video-quality';
+
+/** Le navigateur lit-il le WebM (Chrome, Edge, Firefox) ? Safari et iPhone, non. */
+function canPlayWebm(): boolean {
+  try { return !!document.createElement('video').canPlayType('video/webm; codecs="vp9,opus"'); } catch { return false; }
+}
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { HttpClient, HttpEventType } from '@angular/common/http';
@@ -19,6 +24,7 @@ interface VirtualClass {
   roomName: string;
   recordingUrl: string | null;
   recordingLightUrl?: string | null;
+  recordingHlsUrl?: string | null;
   status: string;
   teacherName: string | null;
   teacherId: number | null;
@@ -175,6 +181,14 @@ interface InviteFailure { email: string; name: string; reason: string; }
               </div>
               <p class="text-muted small mb-3">{{ vc.description }}</p>
 
+              <!-- Téléchargement de la vidéo du cours, pour la revoir sans connexion -->
+              <div *ngIf="vc.hasRecording && vc.status === 'COMPLETED'" class="d-flex flex-wrap gap-2 mb-3">
+                <a class="btn btn-sm btn-outline-primary" [href]="downloadUrl(vc)" [attr.download]="downloadName(vc, false)"
+                   (click)="$event.stopPropagation()">
+                  <i class="bi bi-download me-1"></i>Télécharger la vidéo
+                </a>
+              </div>
+
               <div class="d-flex flex-column gap-2 small text-muted mb-4">
                 <div><i class="bi bi-calendar3 me-2 text-primary"></i>{{ vc.scheduledAt | date:'EEEE d MMMM y':'':'fr' }}</div>
                 <div><i class="bi bi-clock me-2 text-primary"></i>{{ vc.scheduledAt | date:'HH:mm' }} · {{ vc.durationMinutes }}min</div>
@@ -225,8 +239,8 @@ interface InviteFailure { email: string; name: string; reason: string; }
                   <i class="bi bi-archive me-2"></i>Session terminée (sans enregistrement)
                 </button>
               </div>
-              <!-- Séance terminée trop tôt : on la rouvre, le lien déjà partagé redevient utilisable -->
-              <button *ngIf="vc.status === 'COMPLETED' && canSeeAttendance(vc)"
+              <!-- Séance terminée trop tôt, sans enregistrement : on la rouvre, le lien déjà partagé redevient utilisable -->
+              <button *ngIf="vc.status === 'COMPLETED' && !vc.hasRecording && canSeeAttendance(vc)"
                       class="btn btn-outline-primary w-100 mt-2" (click)="reopenSession(vc)">
                 <i class="bi bi-arrow-counterclockwise me-2"></i>Rouvrir la séance (même lien)
               </button>
@@ -235,13 +249,13 @@ interface InviteFailure { email: string; name: string; reason: string; }
                       class="btn btn-outline-primary w-100 mt-2" (click)="openEdit(vc)">
                 <i class="bi bi-pencil-square me-2"></i>Modifier le titre et la durée
               </button>
-              <button *ngIf="canSeeAttendance(vc) && vc.status !== 'CANCELLED'"
+              <button *ngIf="canSeeAttendance(vc) && vc.status !== 'CANCELLED' && !(vc.status === 'COMPLETED' && vc.hasRecording)"
                       class="btn btn-outline-secondary w-100 mt-2" (click)="openInvites(vc)">
                 <i class="bi bi-link-45deg me-2"></i>Lien de la séance
                 <span *ngIf="vc.guestCount" class="badge bg-secondary ms-1">{{ vc.guestCount }}</span>
                 <span *ngIf="vc.sharedLinkActive" class="badge bg-success ms-1" title="Lien partagé actif"><i class="bi bi-link"></i></span>
               </button>
-              <a *ngIf="canSeeAttendance(vc) && (vc.status !== 'SCHEDULED' || isOverdue(vc))"
+              <a *ngIf="authService.isAdmin && (vc.status !== 'SCHEDULED' || isOverdue(vc))"
                  [routerLink]="['/virtual-class', vc.id, 'attendance']"
                  class="btn btn-outline-primary w-100 mt-2">
                 <i class="bi bi-person-check me-2"></i>Présences et rapport
@@ -707,6 +721,8 @@ export class VirtualClassComponent implements OnInit {
 
   /** Professeur de la séance ou administrateur, séance commencée ou terminée. */
   canImportRecording(vc: VirtualClass): boolean {
+    // Cours déjà enregistré : plus besoin d'importer de vidéo
+    if (vc.hasRecording) return false;
     if (vc.status !== 'ONGOING' && vc.status !== 'COMPLETED') return false;
     if (this.authService.isAdmin) return true;
     const currentUserId = this.authService.currentUser?.id;
@@ -768,11 +784,23 @@ export class VirtualClassComponent implements OnInit {
     });
   }
 
+  /** Meilleure version à télécharger : MP4 dès qu'il est prêt (lisible partout), sinon l'original. */
+  downloadUrl(vc: VirtualClass): string | null {
+    return vc.recordingUrl ?? vc.recordingLightUrl ?? null;
+  }
+
+  /** Nom du fichier téléchargé : titre du cours et date, sans caractères interdits. */
+  downloadName(vc: VirtualClass, light: boolean): string {
+    const url = light ? vc.recordingLightUrl : this.downloadUrl(vc);
+    const ext = (url?.match(/\.(mp4|webm|mkv|mov)(?:$|\?)/i)?.[1] || 'mp4').toLowerCase();
+    const title = (vc.title || 'cours').replace(/[«»<>]/g, ' ').replace(/[\\/:*?"|]+/g, '-').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const date = vc.scheduledAt ? String(vc.scheduledAt).slice(0, 10) : '';
+    return `${title}${date ? ' - ' + date : ''}${light ? ' (version légère)' : ''}.${ext}`;
+  }
+
+  /** Supprimer la vidéo d'un cours enregistré : administration seulement. */
   canDelete(vc: VirtualClass): boolean {
-    if (!vc.hasRecording) return false;
-    if (this.authService.isAdmin) return true;
-    const currentUserId = this.authService.currentUser?.id;
-    return !!(this.authService.isTeacher && currentUserId && vc.teacherId === currentUserId);
+    return vc.hasRecording && this.authService.isAdmin;
   }
 
   getTabLabel() { return { upcoming: 'à venir', ongoing: 'en cours', past: 'passée' }[this.activeTab] || ''; }
@@ -806,7 +834,15 @@ export class VirtualClassComponent implements OnInit {
     this.videoIsPaused = true;
 
     // Enregistrement en fichier : lecture en streaming (démarre tout de suite, version légère si la connexion est faible)
-    const url = pickVideoUrl(vc.recordingUrl, vc.recordingLightUrl);
+    const url = pickVideoUrl(vc.recordingUrl, vc.recordingLightUrl, vc.recordingHlsUrl);
+    // Safari et iPhone ne lisent pas le WebM d'origine : la version MP4 est préparée juste après le cours
+    if (url && /\.webm($|\?)/i.test(url) && !canPlayWebm()) {
+      this.playingVcId = null;
+      this.loadingVcId = null;
+      this.inlineError = "Cette vidéo est encore en préparation pour Safari et iPhone. Réessayez dans quelques minutes, "
+        + 'ou ouvrez-la avec Google Chrome.';
+      return;
+    }
     if (url && !url.startsWith('/api/')) {
       this.playingObjectUrl = url;
       return;

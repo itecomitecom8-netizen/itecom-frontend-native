@@ -40,6 +40,7 @@ export interface Lesson {
   videoUrl?: string;
   /** Version légère (360p) pour les connexions faibles et le hors connexion. */
   videoLightUrl?: string | null;
+  videoHlsUrl?: string | null;   // streaming adaptatif HLS
   /** Progression de l'étudiant sur la leçon (0 à 100) et position de reprise de la vidéo (secondes). */
   progressPercentage?: number | null;
   videoPosition?: number | null;
