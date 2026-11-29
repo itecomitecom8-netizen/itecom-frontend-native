@@ -83,6 +83,7 @@ export class LivePlayerComponent implements OnInit, OnDestroy, OnChanges {
   private destroyed = false;
   private session = 0;
   private mediaSource: MediaSource | null = null;
+  private nativeTimer: ReturnType<typeof setInterval> | null = null;
   private objectUrl: string | null = null;
   private readonly silent = { context: new HttpContext().set(SILENT_ERRORS, true) };
 
@@ -90,14 +91,53 @@ export class LivePlayerComponent implements OnInit, OnDestroy, OnChanges {
 
   ngOnInit() { this.pollStatus(); }
 
+  /**
+   * Fin d'une prise de parole : le direct a quelques secondes de retard et contient encore l'échange que
+   * l'étudiant vient d'entendre en temps réel. Il reste muet jusqu'à ce que ce passage soit passé
+   * (sinon l'étudiant réentend sa question et la réponse du professeur : « répétition de parole »).
+   */
+  private muteHoldUntil = 0;
+  private muteHoldTimer: ReturnType<typeof setTimeout> | null = null;
+  private wasForced = false;
+
   ngOnChanges() {
+    if (this.wasForced && !this.forceMute) {
+      const holdMs = Math.min(15000, Math.max(4000, (this.liveLag() + LivePlayerComponent.PIPELINE_DELAY_S) * 1000));
+      this.muteHoldUntil = Date.now() + holdMs;
+      if (this.muteHoldTimer) clearTimeout(this.muteHoldTimer);
+      this.muteHoldTimer = setTimeout(() => this.applyMute(), holdMs + 50);
+    }
+    if (this.forceMute) this.muteHoldUntil = 0;
+    this.wasForced = this.forceMute;
+    this.applyMute();
+  }
+
+  private applyMute() {
     const v = this.videoRef?.nativeElement;
-    if (v) v.muted = this.muted || this.forceMute;
+    if (v) v.muted = this.muted || this.forceMute || Date.now() < this.muteHoldUntil;
+  }
+
+  /** Retard entre le professeur et l'image affichée, hors lecteur : envoi des morceaux (1 s) + découpe (1 s) + réseau. */
+  private static readonly PIPELINE_DELAY_S = 3;
+  /** Retard visé dans le lecteur, et seuils de rattrapage (accéléré léger, puis saut). */
+  private static readonly TARGET_LAG_S = 1.5;
+  private static readonly SPEEDUP_LAG_S = 2.5;
+  private static readonly JUMP_LAG_S = 5;
+
+  /** Secondes entre l'image affichée et la fin de ce qui est chargé (le plus récent du direct). */
+  private liveLag(): number {
+    const v = this.videoRef?.nativeElement;
+    if (!v) return 0;
+    const r = v.seekable?.length ? v.seekable : v.buffered;
+    if (!r?.length) return 0;
+    return Math.max(0, r.end(r.length - 1) - v.currentTime);
   }
 
   ngOnDestroy() {
     this.destroyed = true;
     if (this.statusTimer) clearTimeout(this.statusTimer);
+    if (this.muteHoldTimer) clearTimeout(this.muteHoldTimer);
+    if (this.nativeTimer) clearInterval(this.nativeTimer);
     this.teardown();
   }
 
@@ -112,7 +152,8 @@ export class LivePlayerComponent implements OnInit, OnDestroy, OnChanges {
   unmute() {
     const v = this.videoRef.nativeElement;
     this.muted = false;
-    v.muted = false;
+    this.muteHoldUntil = 0;
+    v.muted = this.forceMute;
     v.play().then(() => this.needsTap = false).catch(() => this.needsTap = true);
   }
 
@@ -147,6 +188,9 @@ export class LivePlayerComponent implements OnInit, OnDestroy, OnChanges {
         video.src = masterUrl;
         this.qualityLabel = 'Auto';
         await this.playWhenReady(video, session);
+        // Safari / iPhone : le lecteur intégré démarre loin du direct ; on le rapproche régulièrement
+        if (this.nativeTimer) clearInterval(this.nativeTimer);
+        this.nativeTimer = setInterval(() => { if (session === this.session) this.keepNearLive(video); }, 1000);
         return;
       }
       await this.startMse(masterUrl, session);
@@ -205,8 +249,8 @@ export class LivePlayerComponent implements OnInit, OnDestroy, OnChanges {
       try {
         const pl = await this.loadMedia(variant.uri);
         if (lastSeq < 0 || pl.segments.every(s => s.seq > lastSeq + 1)) {
-          // Début, ou trop de retard (segments déjà effacés) : on repart près du direct
-          lastSeq = (pl.segments[Math.max(0, pl.segments.length - 3)]?.seq ?? 0) - 1;
+          // Début, ou trop de retard (segments déjà effacés) : on repart au dernier segment (1 s), au plus près du direct
+          lastSeq = (pl.segments[Math.max(0, pl.segments.length - 2)]?.seq ?? 0) - 1;
         }
         let switchTo = level;
         for (const seg of pl.segments) {
@@ -234,6 +278,7 @@ export class LivePlayerComponent implements OnInit, OnDestroy, OnChanges {
         level = switchTo;
         failures = 0;
         this.keepNearLive(video, sb);
+        this.trimBuffer(video, sb);
       } catch {
         if (++failures >= 5 && session === this.session) {
           // Réseau très instable : on repart de zéro, au plus près du direct
@@ -241,20 +286,36 @@ export class LivePlayerComponent implements OnInit, OnDestroy, OnChanges {
           failures = 0;
         }
       }
-      await new Promise(r => setTimeout(r, 1000));
+      // Segments d'1 s : liste relue deux fois par seconde
+      await new Promise(r => setTimeout(r, 500));
     }
   }
 
-  /** Reste proche du direct et garde peu de vidéo en mémoire. */
-  private keepNearLive(video: HTMLVideoElement, sb: SourceBuffer) {
+  /**
+   * Reste proche du direct : léger accéléré (imperceptible) quand le retard grandit, saut au plus récent
+   * s'il devient trop grand (connexion qui a calé).
+   */
+  private keepNearLive(video: HTMLVideoElement, sb?: SourceBuffer) {
+    if (sb?.updating) return;
+    const lag = this.liveLag();
+    if (lag > LivePlayerComponent.JUMP_LAG_S) {
+      video.currentTime = video.currentTime + lag - LivePlayerComponent.TARGET_LAG_S;
+      video.playbackRate = 1;
+    } else if (lag > LivePlayerComponent.SPEEDUP_LAG_S) {
+      video.playbackRate = 1.1;
+    } else if (lag < LivePlayerComponent.TARGET_LAG_S) {
+      video.playbackRate = 1;
+    }
+    if (video.paused && !this.needsTap && this.state === 'playing') video.play().catch(() => {});
+  }
+
+  /** Garde peu de vidéo en mémoire. */
+  private trimBuffer(video: HTMLVideoElement, sb: SourceBuffer) {
     if (!sb.buffered.length || sb.updating) return;
-    const end = sb.buffered.end(sb.buffered.length - 1);
-    if (end - video.currentTime > 20) video.currentTime = end - 6;
     const start = sb.buffered.start(0);
     if (video.currentTime - start > 90) {
       try { sb.remove(start, video.currentTime - 60); } catch { /* occupé : au prochain tour */ }
     }
-    if (video.paused && !this.needsTap && this.state === 'playing') video.play().catch(() => {});
   }
 
   private append(sb: SourceBuffer, data: ArrayBuffer): Promise<void> {
@@ -317,6 +378,7 @@ export class LivePlayerComponent implements OnInit, OnDestroy, OnChanges {
 
   private teardown() {
     this.session++;
+    if (this.nativeTimer) { clearInterval(this.nativeTimer); this.nativeTimer = null; }
     const video = this.videoRef?.nativeElement;
     if (video) {
       video.onplaying = null;

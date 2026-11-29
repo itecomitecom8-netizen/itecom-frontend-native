@@ -53,6 +53,7 @@ interface Floor { hands: Hand[]; speaker: Hand | null; me: string; canManage: bo
             <span class="small">: le professeur et la classe vous entendent.</span>
             <span class="level ms-2" [title]="'Niveau du micro'"><span [style.width.%]="micLevel * 100"></span></span>
             <button class="btn btn-danger btn-sm ms-auto" (click)="endTurn()"><i class="bi bi-mic-mute me-1"></i>Terminer</button>
+            <span class="small w-100"><i class="bi bi-headphones me-1"></i>Avec des écouteurs, le son est plus net et sans écho.</span>
           </div>
         </ng-container>
       </ng-container>

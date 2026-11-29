@@ -208,7 +208,7 @@ interface RollCall {
         </div>
         <div *ngIf="uploading && !recording" class="alert alert-warning d-flex gap-2 align-items-center">
           <span class="spinner-border spinner-border-sm"></span>
-          <span>Envoi de la fin du cours<span *ngIf="chunksLeft"> : encore {{ chunksLeft }} morceau(x) de 2 s</span>.
+          <span>Envoi de la fin du cours<span *ngIf="chunksLeft"> : encore {{ chunksLeft }} morceau(x) d'1 s</span>.
             <strong>Ne fermez pas cette page.</strong></span>
         </div>
         <div *ngIf="uploadError" class="alert alert-danger">
@@ -322,7 +322,8 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   private recordedChunks: Blob[] = [];
 
   // Diffusion et sauvegarde : un morceau toutes les 2 s, dans l'ordre, renvoyé en cas de coupure
-  private static readonly CHUNK_MS = 2000;
+  /** Morceaux d'1 s : le direct suit le professeur de plus près (moins de retard pour les étudiants). */
+  private static readonly CHUNK_MS = 1000;
   private chunkSeq = 0;
   private chunkQueue: { seq: number; blob: Blob }[] = [];
   private chunkSending = false;
@@ -636,6 +637,7 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   speakerLevel = 0;
   private floorTimer: ReturnType<typeof setInterval> | null = null;
   private hostVoice: VoiceLink | null = null;
+  private broadcastMicGain: GainNode | null = null;
   private hostVoiceMic: MediaStream | null = null;
   private lastHandCount = 0;
 
@@ -663,7 +665,13 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       for (const v of data) peak = Math.max(peak, Math.abs(v - 128) / 128);
       this.micLevel = Math.min(1, peak * 1.5);
       if (this.hostVoice) this.speakerLevel = Math.min(1, this.hostVoice.remoteLevel * 1.5);
-    }, 100);
+      // Anti-écho : la voix de l'étudiant sort des haut-parleurs et revient dans ce micro ; elle est déjà
+      // ajoutée telle quelle au cours, donc pendant qu'il parle le micro est baissé (sinon la classe l'entend deux fois)
+      if (this.broadcastMicGain) {
+        const duck = this.hostVoice?.remoteActive ? 0.08 : 1;
+        this.broadcastMicGain.gain.setTargetAtTime(duck, ctx.currentTime, duck < 1 ? 0.03 : 0.25);
+      }
+    }, 50);
   }
 
   /** Mains levées et prise de parole (animateurs), toutes les 2,5 s. */
@@ -868,7 +876,8 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
 
       // 2. Capturer le microphone de l'appareil connecté
       try {
-        this.micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+        this.micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
       } catch {
         this.micStream = null;
       }
@@ -889,7 +898,9 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       }
       if (this.micStream && this.micStream.getAudioTracks().length > 0) {
         const micSource = audioCtx.createMediaStreamSource(this.micStream);
-        micSource.connect(dest);
+        // Volume du micro dans le cours : baissé pendant qu'un étudiant parle (voir startMicMeter)
+        this.broadcastMicGain = audioCtx.createGain();
+        micSource.connect(this.broadcastMicGain).connect(dest);
         this.micStream.getAudioTracks().forEach(t => t.enabled = this.micOn);
       }
 
@@ -983,6 +994,7 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
     this.micStream = null;
     this.recordingAudioCtx?.close();
     this.recordingAudioCtx = null;
+    this.broadcastMicGain = null;
     this.recording = false;
     this.chunkQueue = [];
     await this.waitForChunks(30000);   // le morceau en cours d'envoi finit avant la suppression
@@ -1048,6 +1060,7 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
     this.micStream = null;
     this.recordingAudioCtx?.close();
     this.recordingAudioCtx = null;
+    this.broadcastMicGain = null;
     this.recording = false;
   }
 
@@ -1161,7 +1174,7 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       this.unsentRecording = blob;
       this.unsentThumbnail = thumbnail;
       this.uploadError = this.chunkQueue.length && !this.chunkFailed
-        ? `La fin de l'enregistrement n'est pas encore envoyée (${this.chunkQueue.length} morceau(x) de 2 s) : connexion trop faible. `
+        ? `La fin de l'enregistrement n'est pas encore envoyée (${this.chunkQueue.length} morceau(x) d'1 s) : connexion trop faible. `
           + "Ce qui a déjà été envoyé est sauvegardé sur la plateforme. Ne fermez pas cette page, cliquez sur « Réessayer l'envoi »."
         : "L'enregistrement n'a pas pu être envoyé (connexion trop faible). Ne fermez pas cette page : "
           + "cliquez sur « Réessayer l'envoi », ou téléchargez une copie sur cet ordinateur.";
