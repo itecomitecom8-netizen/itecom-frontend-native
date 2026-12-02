@@ -862,6 +862,25 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
     }
   }
 
+  /** Attend que l'écran ou la caméra produise une image (au plus timeoutMs), sans rien afficher. */
+  private firstVideoFrame(stream: MediaStream, timeoutMs: number): Promise<void> {
+    const tracks = stream.getVideoTracks();
+    if (!tracks.length) return Promise.resolve();
+    return new Promise<void>(resolve => {
+      const v = document.createElement('video');
+      v.muted = true;
+      v.playsInline = true;
+      v.srcObject = new MediaStream(tracks);
+      let done = false;
+      const finish = () => { if (done) return; done = true; v.pause(); v.srcObject = null; resolve(); };
+      setTimeout(finish, timeoutMs);
+      const anyV = v as any;
+      if (typeof anyV.requestVideoFrameCallback === 'function') anyV.requestVideoFrameCallback(() => finish());
+      else v.addEventListener('loadeddata', () => finish(), { once: true });
+      v.play().catch(() => finish());
+    });
+  }
+
   /** Professeur : lance le cours en direct depuis son écran ou sa caméra (micro vérifié ensuite). */
   async startBroadcast(source: 'screen' | 'camera') {
     if (this.recording || this.uploading) return;
@@ -1010,7 +1029,10 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
         ...dest.stream.getAudioTracks()
       ]);
 
-      // 5. Lancer l'enregistrement
+      // 5. Attendre la première image : sinon Chrome peut écrire une vidéo sans piste image (direct impossible)
+      await this.firstVideoFrame(display, 3000);
+
+      // 6. Lancer l'enregistrement
       this.recordedChunks = [];
       this.chunkSeq = 0;
       this.chunkQueue = [];
