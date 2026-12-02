@@ -164,6 +164,10 @@ interface RollCall {
               <span *ngIf="!recording && liveByOther" class="badge bg-danger"><i class="bi bi-broadcast me-1"></i>EN DIRECT · {{ liveBy }}</span>
               <button *ngIf="floorCanManage" class="tool" [class.on]="hands.length > 0" (click)="showHands = !showHands" title="Mains levées">
                 <i class="bi bi-hand-index-thumb"></i><span>Mains <span *ngIf="hands.length" class="badge bg-warning text-dark">{{ hands.length }}</span></span></button>
+              <button *ngIf="canMute" class="tool" [class.on]="allMuted" (click)="toggleAllMics()"
+                      [title]="allMuted ? 'Réactiver les micros de tous les étudiants' : 'Couper les micros de tous les étudiants'">
+                <i class="bi" [class.bi-mic-mute-fill]="allMuted" [class.bi-mic]="!allMuted"></i>
+                <span>{{ allMuted ? 'Micros coupés' : 'Couper les micros' }}</span></button>
               <button class="tool" [disabled]="rollCallBusy || activeRollCall?.open" (click)="startRollCall()" title="Faire l'appel">
                 <i class="bi bi-person-raised-hand"></i><span>Appel</span></button>
               <span class="flex-grow-1"></span>
@@ -180,15 +184,22 @@ interface RollCall {
                 <i *ngIf="!ending" class="bi bi-box-arrow-right"></i><span>Terminer</span></button>
             </div>
             <!-- Prise de parole : étudiant qui parle, mains levées -->
-            <div *ngIf="isTeacher && floorCanManage && (speaker || (showHands && hands.length) || (hands.length && !speaker))" class="hands-bar">
+            <div *ngIf="isTeacher && (floorCanManage || (canMute && speaker)) && (speaker || (showHands && hands.length) || (hands.length && !speaker))" class="hands-bar">
               <div *ngIf="speaker" class="d-flex flex-wrap align-items-center gap-2 mb-1">
                 <span class="rec-dot"></span>
                 <strong>{{ speaker.name }}</strong><span class="small">a la parole</span>
                 <span *ngIf="!voiceReady" class="small text-muted"><span class="spinner-border spinner-border-sm me-1"></span>en attente de son micro…</span>
                 <span *ngIf="voiceReady" class="mic-level dark"><span [style.width.%]="speakerLevel * 100"></span></span>
                 <span *ngIf="!recording" class="small text-warning">Vous ne diffusez pas : vous seul(e) l'entendez.</span>
-                <button class="btn btn-sm btn-outline-danger ms-auto" (click)="revokeFloor()"><i class="bi bi-mic-mute me-1"></i>Retirer la parole</button>
+                <span *ngIf="isStudentMuted(speaker.key)" class="badge bg-secondary"><i class="bi bi-mic-mute-fill me-1"></i>micro coupé</span>
+                <button *ngIf="canMute" class="btn btn-sm ms-auto"
+                        [class.btn-outline-secondary]="!isStudentMuted(speaker.key)" [class.btn-success]="isStudentMuted(speaker.key)"
+                        (click)="toggleStudentMic(speaker.key)">
+                  <i class="bi me-1" [class.bi-mic-mute]="!isStudentMuted(speaker.key)" [class.bi-mic]="isStudentMuted(speaker.key)"></i>
+                  {{ isStudentMuted(speaker.key) ? 'Réactiver son micro' : 'Couper son micro' }}</button>
+                <button *ngIf="floorCanManage" class="btn btn-sm btn-outline-danger" [class.ms-auto]="!canMute" (click)="revokeFloor()"><i class="bi bi-x-circle me-1"></i>Retirer la parole</button>
               </div>
+              <ng-container *ngIf="floorCanManage">
               <div *ngFor="let h of hands" class="d-flex align-items-center gap-2 py-1">
                 <i class="bi bi-hand-index-thumb-fill text-warning"></i>
                 <span class="flex-grow-1">{{ h.name }}</span>
@@ -197,6 +208,7 @@ interface RollCall {
                         [title]="speaker ? 'Retirez d’abord la parole à ' + speaker.name : ''">
                   <i class="bi bi-mic me-1"></i>Donner la parole</button>
               </div>
+              </ng-container>
             </div>
 
             <p *ngIf="isTeacher && !recording && liveByOther" class="small text-muted mt-2 mb-0">
@@ -633,6 +645,12 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   speaker: { key: string; name: string } | null = null;
   floorCanManage = false;
   showHands = false;
+  /** Professeur de la séance ou administrateur : peut couper les micros des étudiants. */
+  canMute = false;
+  allMuted = false;
+  mutedKeys = new Set<string>();
+  /** Étudiants réactivés un par un après « Couper tous les micros » (suivi local, le serveur fait foi). */
+  private unmutedSinceAll = new Set<string>();
   voiceReady = false;
   speakerLevel = 0;
   private floorTimer: ReturnType<typeof setInterval> | null = null;
@@ -677,10 +695,14 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   /** Mains levées et prise de parole (animateurs), toutes les 2,5 s. */
   private refreshFloor() {
     if (!this.vc) return;
-    this.http.get<{ hands: { key: string; name: string; raisedAt: number }[]; speaker: { key: string; name: string } | null; canManage: boolean }>(
+    this.http.get<{ hands: { key: string; name: string; raisedAt: number }[]; speaker: { key: string; name: string } | null; canManage: boolean;
+                    canMute?: boolean; allMuted?: boolean; muted?: string[] }>(
       `/api/virtual-classes/${this.vc.id}/floor`, { context: new HttpContext().set(SILENT_ERRORS, true) }).subscribe({
       next: f => {
         this.floorCanManage = f.canManage;
+        this.canMute = !!f.canMute;
+        this.allMuted = !!f.allMuted;
+        this.mutedKeys = new Set(f.muted || []);
         this.hands = f.hands || [];
         if (this.hands.length > this.lastHandCount && f.canManage) {
           this.beep();
@@ -703,6 +725,39 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
     this.http.post(`/api/virtual-classes/${this.vc.id}/floor`, {}, { params: { key } }).subscribe({
       next: () => this.refreshFloor(),
       error: () => this.refreshFloor()
+    });
+  }
+
+  /** Micro de l'étudiant coupé par l'animateur (seul, ou avec tous) : sa voix n'est plus transmise. */
+  isStudentMuted(key: string): boolean {
+    return this.mutedKeys.has(key) || (this.allMuted && !this.unmutedSinceAll.has(key));
+  }
+
+  /** Couper / réactiver le micro d'un étudiant (professeur de la séance ou administrateur). */
+  toggleStudentMic(key: string) {
+    if (!this.vc) return;
+    const muted = !this.isStudentMuted(key);
+    if (muted) { this.mutedKeys.add(key); this.unmutedSinceAll.delete(key); }
+    else { this.mutedKeys.delete(key); if (this.allMuted) this.unmutedSinceAll.add(key); }
+    this.http.post(`/api/virtual-classes/${this.vc.id}/mute`, {}, { params: { key, muted: String(muted) } }).subscribe({
+      next: () => this.refreshFloor(),
+      error: e => { this.dialogs.toast(e?.error?.message || 'Impossible de changer ce micro.', 'danger'); this.refreshFloor(); }
+    });
+  }
+
+  /** Couper / réactiver les micros de tous les étudiants. */
+  toggleAllMics() {
+    if (!this.vc) return;
+    const muted = !this.allMuted;
+    this.allMuted = muted;
+    this.unmutedSinceAll.clear();
+    if (!muted) this.mutedKeys.clear();
+    this.http.post(`/api/virtual-classes/${this.vc.id}/mute-all`, {}, { params: { muted: String(muted) } }).subscribe({
+      next: () => {
+        this.dialogs.toast(muted ? 'Micros de tous les étudiants coupés.' : 'Micros des étudiants réactivés.', muted ? 'warning' : 'success');
+        this.refreshFloor();
+      },
+      error: e => { this.dialogs.toast(e?.error?.message || 'Impossible de changer les micros.', 'danger'); this.refreshFloor(); }
     });
   }
 

@@ -7,7 +7,7 @@ import { checkMicrophone } from './microphone-check';
 import { VoiceLink } from './voice-link';
 
 interface Hand { key: string; name: string; raisedAt: number; }
-interface Floor { hands: Hand[]; speaker: Hand | null; me: string; canManage: boolean; }
+interface Floor { hands: Hand[]; speaker: Hand | null; me: string; canManage: boolean; allMuted?: boolean; meMuted?: boolean; }
 
 /**
  * Étudiant ou invité : lever la main, puis parler au professeur quand il donne la parole.
@@ -50,9 +50,16 @@ interface Floor { hands: Hand[]; speaker: Hand | null; me: string; canManage: bo
           <div class="alert alert-danger py-2 px-3 mb-0 d-flex flex-wrap align-items-center gap-2 w-100">
             <span class="rec-dot"></span>
             <strong>Vous avez la parole</strong>
-            <span class="small">: le professeur et la classe vous entendent.</span>
-            <span class="level ms-2" [title]="'Niveau du micro'"><span [style.width.%]="micLevel * 100"></span></span>
-            <button class="btn btn-danger btn-sm ms-auto" (click)="endTurn()"><i class="bi bi-mic-mute me-1"></i>Terminer</button>
+            <span *ngIf="micOn" class="small">: le professeur et la classe vous entendent.</span>
+            <span *ngIf="micOn" class="level ms-2" [title]="'Niveau du micro'"><span [style.width.%]="micLevel * 100"></span></span>
+            <span *ngIf="mutedByHost" class="badge bg-dark"><i class="bi bi-mic-mute-fill me-1"></i>Micro coupé par le professeur</span>
+            <span *ngIf="!mutedByHost && !selfMicOn" class="badge bg-secondary"><i class="bi bi-mic-mute-fill me-1"></i>Micro coupé</span>
+            <button class="btn btn-sm ms-auto" [class.btn-outline-dark]="selfMicOn" [class.btn-success]="!selfMicOn"
+                    [disabled]="mutedByHost" (click)="toggleMic()"
+                    [title]="mutedByHost ? 'Le professeur a coupé votre micro : il doit le réactiver' : ''">
+              <i class="bi me-1" [class.bi-mic-mute]="selfMicOn" [class.bi-mic]="!selfMicOn"></i>
+              {{ selfMicOn ? 'Couper mon micro' : 'Activer mon micro' }}</button>
+            <button class="btn btn-danger btn-sm" (click)="endTurn()"><i class="bi bi-x-circle me-1"></i>Terminer</button>
             <span class="small w-100"><i class="bi bi-headphones me-1"></i>Avec des écouteurs, le son est plus net et sans écho.</span>
           </div>
         </ng-container>
@@ -83,6 +90,12 @@ export class StudentFloorComponent implements OnInit, OnDestroy {
   busy = false;
   error = '';
   micLevel = 0;
+  /** Choix de l'étudiant (bouton « Couper / Activer mon micro »). */
+  selfMicOn = true;
+  /** Micro coupé par le professeur ou un administrateur : l'étudiant ne peut pas le rallumer lui-même. */
+  mutedByHost = false;
+  /** Le micro envoie vraiment le son. */
+  get micOn(): boolean { return this.selfMicOn && !this.mutedByHost; }
 
   private timer: ReturnType<typeof setInterval> | null = null;
   private link: VoiceLink | null = null;
@@ -110,6 +123,13 @@ export class StudentFloorComponent implements OnInit, OnDestroy {
   private refresh() {
     this.http.get<Floor>(`${this.apiBase}/floor`, { ...this.silent, params: this.params }).subscribe({
       next: f => {
+        const wasMutedByHost = this.mutedByHost;
+        this.mutedByHost = !!f.meMuted;
+        if (this.mutedByHost !== wasMutedByHost) {
+          this.applyMic();
+          if (this.state === 'speaking') this.dialogs.toast(this.mutedByHost
+            ? 'Le professeur a coupé votre micro.' : 'Le professeur a réactivé votre micro.', this.mutedByHost ? 'warning' : 'success');
+        }
         const mine = f.speaker?.key === f.me;
         if (mine) {
           if (this.state !== 'speaking') this.state = 'granted';
@@ -154,6 +174,8 @@ export class StudentFloorComponent implements OnInit, OnDestroy {
       this.link = new VoiceLink(this.voiceUrl());
       await this.link.open();
       this.link.sendFrom(this.mic);
+      this.selfMicOn = true;
+      this.applyMic();
       this.startMeter(this.mic);
       this.state = 'speaking';
       this.speakingChange.emit(true);
@@ -162,6 +184,19 @@ export class StudentFloorComponent implements OnInit, OnDestroy {
       this.error = 'Le micro ou la connexion audio n\'a pas pu démarrer. Vérifiez l\'autorisation du micro, ou écrivez votre question dans le chat.';
     }
     this.busy = false;
+  }
+
+  /** L'étudiant coupe ou rallume son micro (sans quitter la prise de parole). */
+  toggleMic() {
+    if (this.mutedByHost) return;
+    this.selfMicOn = !this.selfMicOn;
+    this.applyMic();
+  }
+
+  /** Micro coupé = piste désactivée : plus aucun son n'est capté ni envoyé. */
+  private applyMic() {
+    this.mic?.getAudioTracks().forEach(t => t.enabled = this.micOn);
+    if (!this.micOn) this.micLevel = 0;
   }
 
   endTurn() {
