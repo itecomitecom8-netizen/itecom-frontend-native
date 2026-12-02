@@ -777,6 +777,29 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       : "Ce navigateur ne permet pas de partager l'écran. Utilisez Google Chrome ou Microsoft Edge sur ordinateur.";
   }
 
+  /**
+   * Séance pas encore à son heure : fenêtre « Démarrer maintenant ? » (pour tous, administrateurs compris).
+   * Oui : la séance passe « En cours » avant l'heure (confirmation envoyée au serveur).
+   */
+  private async confirmEarlyStart(message?: string): Promise<boolean> {
+    const ok = await this.dialogs.confirm({
+      title: 'Le cours n\'a pas encore commencé',
+      message: message || 'Ce cours n\'est pas encore à son heure. Voulez-vous le démarrer maintenant ?',
+      icon: 'bi-clock',
+      confirmText: 'Démarrer maintenant',
+      cancelText: 'Attendre l\'heure'
+    });
+    if (!ok || !this.vc) return false;
+    try {
+      await firstValueFrom(this.http.put(`/api/teacher/virtual-classes/${this.vc.id}/status`, {},
+        { params: { status: 'ONGOING', early: 'true' } }));
+      this.vc.status = 'ONGOING';
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Professeur : lance le cours en direct depuis son écran ou sa caméra (micro vérifié ensuite). */
   async startBroadcast(source: 'screen' | 'camera') {
     if (this.recording || this.uploading) return;
@@ -860,11 +883,19 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
 
       // Un seul enregistrement à la fois par séance (professeur, admin, DR, DG…) : on réserve avant de commencer
       try {
-        await firstValueFrom(this.http.post(`/api/teacher/virtual-classes/${this.vc!.id}/recording/start`, {},
+        const reserve = () => firstValueFrom(this.http.post(`/api/teacher/virtual-classes/${this.vc!.id}/recording/start`, {},
           { context: new HttpContext().set(SILENT_ERRORS, true) }));
+        try {
+          await reserve();
+        } catch (e: any) {
+          // Avant l'heure du cours : on demande confirmation, puis la séance démarre et on réessaie
+          if (!e?.error?.tooEarly || !(await this.confirmEarlyStart(e.error.message))) throw e?.error?.tooEarly ? { early: true } : e;
+          await reserve();
+        }
       } catch (e: any) {
         this.displayStream?.getTracks().forEach(t => t.stop());
         this.displayStream = null;
+        if (e?.early) return false;   // démarrage avant l'heure refusé par l'utilisateur : rien d'autre à dire
         if (e?.status === 409) this.recordingConflict = true;
         await this.dialogs.alert({
           title: e?.status === 409 ? 'Le cours est déjà enregistré' : "Enregistrement impossible",

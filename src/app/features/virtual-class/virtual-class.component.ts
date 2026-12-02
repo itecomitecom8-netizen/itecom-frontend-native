@@ -210,6 +210,7 @@ interface InviteFailure { email: string; name: string; reason: string; }
                       class="btn btn-primary fw-bold w-100"
                       (click)="startSession(vc)">
                 <i class="bi bi-play-circle me-2"></i>Démarrer la session
+                <small *ngIf="isBeforeStart(vc)" class="d-block fw-normal opacity-75">prévue le {{ vc.scheduledAt | date:'dd/MM à HH:mm' }}</small>
               </button>
               <button *ngIf="vc.status === 'SCHEDULED' && !isOverdue(vc) && authService.isStudent" class="btn btn-outline-primary w-100" disabled>
                 <i class="bi bi-bell me-2"></i>Rappel activé
@@ -961,10 +962,37 @@ export class VirtualClassComponent implements OnInit {
     });
   }
 
-  startSession(vc: VirtualClass) {
-    this.http.put<VirtualClass>(`/api/teacher/virtual-classes/${vc.id}/status`, {}, { params: { status: 'ONGOING' } }).subscribe({
+  /** Le cours n'est pas encore à son heure (séance à venir). */
+  isBeforeStart(vc: VirtualClass): boolean {
+    return vc.status === 'SCHEDULED' && !!vc.scheduledAt && new Date(vc.scheduledAt).getTime() > Date.now();
+  }
+
+  /**
+   * Démarre la séance. Avant l'heure prévue (administrateurs compris) : fenêtre de confirmation,
+   * le cours ne démarre en avance que sur « Démarrer maintenant ».
+   */
+  async startSession(vc: VirtualClass, askEarly = false) {
+    let early = false;
+    if (askEarly || this.isBeforeStart(vc)) {
+      const when = new Date(vc.scheduledAt).toLocaleString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+      early = await this.dialogs.confirm({
+        title: 'Le cours n\'a pas encore commencé',
+        message: '« ' + vc.title + ' » est prévu le ' + when + '. Voulez-vous le démarrer maintenant, avant l\'heure ?',
+        icon: 'bi-clock',
+        confirmText: 'Démarrer maintenant',
+        cancelText: 'Attendre l\'heure'
+      });
+      if (!early) return;
+    }
+    const params: Record<string, string> = { status: 'ONGOING' };
+    if (early) params['early'] = 'true';
+    this.http.put<VirtualClass>(`/api/teacher/virtual-classes/${vc.id}/status`, {}, { params }).subscribe({
       next: () => { vc.status = 'ONGOING'; this.joinRoom(vc.id); },
-      error: () => { this.joinRoom(vc.id); }
+      error: e => {
+        // L'heure n'est pas encore venue selon le serveur (horloge de l'appareil en avance) : on redemande
+        if (e?.error?.tooEarly && !early) { this.startSession(vc, true); return; }
+        this.joinRoom(vc.id);
+      }
     });
   }
 
