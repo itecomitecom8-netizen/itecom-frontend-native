@@ -1,6 +1,6 @@
 import { Component, ElementRef, HostListener, OnDestroy, OnInit, ViewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { RouterLink, ActivatedRoute, Router } from '@angular/router';
+import { ActivatedRoute, Router } from '@angular/router';
 import { HttpClient, HttpContext } from '@angular/common/http';
 import { SILENT_ERRORS } from '../../core/interceptors/error.interceptor';
 import { firstValueFrom } from 'rxjs';
@@ -8,6 +8,7 @@ import { AuthService } from '../../core/services/auth.service';
 import { DialogService } from '../../core/services/dialog.service';
 import { checkMicrophone, ScreenWakeLock } from './microphone-check';
 import { LivePlayerComponent } from './live-player.component';
+import { LeaveChoice, LeaveChoiceComponent } from './leave-choice.component';
 import { ClassSidePanelComponent } from './class-side-panel.component';
 import { StudentFloorComponent } from './student-floor.component';
 import { VoiceLink, voiceSocketUrl } from './voice-link';
@@ -36,7 +37,7 @@ interface RollCall {
 @Component({
   selector: 'app-virtual-class-room',
   standalone: true,
-  imports: [CommonModule, RouterLink, LivePlayerComponent, ClassSidePanelComponent, StudentFloorComponent],
+  imports: [CommonModule, LivePlayerComponent, ClassSidePanelComponent, StudentFloorComponent],
   template: `
     <!-- Fin de séance dans moins de 2 minutes : chrono pour le professeur / l'administrateur -->
     <div *ngIf="isTeacher && endCountdown !== null" class="end-countdown shadow-lg" role="alert" aria-live="assertive">
@@ -53,7 +54,7 @@ interface RollCall {
 
     <div class="fade-in-up">
       <div class="d-flex align-items-center gap-3 mb-3">
-        <a routerLink="/virtual-class" class="btn btn-outline-secondary btn-sm">
+        <a href="/virtual-class" class="btn btn-outline-secondary btn-sm" (click)="leave($event)" title="Quitter la salle">
           <i class="bi bi-arrow-left"></i>
         </a>
         <div>
@@ -1345,9 +1346,40 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   }
 
   /** « Terminer la session » : confirmation, sauvegarde de l'enregistrement, puis l'onglet « Passées ». */
-  async endSession(auto = false) {
+  /**
+   * Flèche « retour » : un administrateur qui quitte une séance en cours choisit entre la terminer,
+   * la remettre « À venir », ou juste quitter. Les autres quittent directement.
+   */
+  async leave(event: Event) {
+    event.preventDefault();
+    if (!this.vc || !this.authService.isAdmin || this.vc.status !== 'ONGOING') {
+      this.router.navigate(['/virtual-class']);
+      return;
+    }
+    const choice = await this.dialogs.open<LeaveChoice>(LeaveChoiceComponent, {
+      title: 'Quitter la séance', icon: 'bi-box-arrow-left', size: 'md',
+      data: { title: this.vc.title, broadcasting: this.recording }
+    }).afterClosed;
+    if (choice === 'end') {
+      await this.endSession(false, true);
+    } else if (choice === 'schedule') {
+      try {
+        await firstValueFrom(this.http.put(`/api/teacher/virtual-classes/${this.vc.id}/status`, {}, { params: { status: 'SCHEDULED' } }));
+        this.vc.status = 'SCHEDULED';
+        this.dialogs.toast('Séance remise dans « À venir ».', 'success');
+        this.router.navigate(['/virtual-class'], { queryParams: { tab: 'upcoming' } });
+      } catch (e: any) {
+        this.dialogs.toast(e?.error?.message || 'Impossible de remettre la séance « À venir ».', 'danger');
+      }
+    } else if (choice === 'leave') {
+      this.router.navigate(['/virtual-class'], { queryParams: { tab: 'ongoing' } });
+    }
+  }
+
+  /** @param confirmed déjà confirmé (fenêtre « Quitter la séance ») : pas de seconde question */
+  async endSession(auto = false, confirmed = false) {
     if (!this.vc || this.ending) return;
-    const ok = auto || await this.dialogs.confirm({
+    const ok = auto || confirmed || await this.dialogs.confirm({
       title: 'Terminer la séance ?',
       message: this.recording
         ? "L'enregistrement en cours sera arrêté et sauvegardé, puis la séance sera fermée : "
