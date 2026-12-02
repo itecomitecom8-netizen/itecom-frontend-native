@@ -201,6 +201,11 @@ interface InviteFailure { email: string; name: string; reason: string; }
                       (click)="joinRoom(vc.id)">
                 <i class="bi bi-camera-video-fill me-2"></i>Rejoindre maintenant
               </button>
+              <!-- Séance démarrée par erreur ou trop tôt : elle repasse dans « À venir » -->
+              <button *ngIf="vc.status === 'ONGOING' && canSeeAttendance(vc)"
+                      class="btn btn-outline-secondary w-100 mt-2" (click)="backToScheduled(vc)">
+                <i class="bi bi-calendar3 me-2"></i>Remettre en « À venir »
+              </button>
               <button *ngIf="vc.status === 'SCHEDULED' && !isOverdue(vc) && (authService.isTeacher || authService.isAdmin)"
                       class="btn btn-primary fw-bold w-100"
                       (click)="startSession(vc)">
@@ -960,6 +965,26 @@ export class VirtualClassComponent implements OnInit {
     this.http.put<VirtualClass>(`/api/teacher/virtual-classes/${vc.id}/status`, {}, { params: { status: 'ONGOING' } }).subscribe({
       next: () => { vc.status = 'ONGOING'; this.joinRoom(vc.id); },
       error: () => { this.joinRoom(vc.id); }
+    });
+  }
+
+  /** Séance en cours remise « À venir » (démarrée par erreur ou trop tôt) : le direct en cours s'arrête. */
+  async backToScheduled(vc: VirtualClass) {
+    const ok = await this.dialogs.confirm({
+      title: 'Remettre « ' + vc.title + ' » en « À venir » ?',
+      message: 'La séance n\'est plus en cours : le direct s\'arrête et les participants devront attendre qu\'elle soit redémarrée. '
+        + 'Le lien et l\'enregistrement déjà envoyé sont gardés.'
+        + (this.isOverdue({ ...vc, status: 'SCHEDULED' }) ? ' Son heure de fin est déjà passée : elle apparaîtra dans « Passées » (non tenue).' : ''),
+      icon: 'bi-calendar3',
+      confirmText: 'Remettre en « À venir »'
+    });
+    if (!ok) return;
+    this.http.put<VirtualClass>(`/api/teacher/virtual-classes/${vc.id}/status`, {}, { params: { status: 'SCHEDULED' } }).subscribe({
+      next: () => {
+        vc.status = 'SCHEDULED';
+        this.dialogs.toast('Séance remise dans « À venir ».', 'success');
+      },
+      error: e => this.dialogs.toast(e?.error?.message || 'Impossible de changer le statut de la séance.', 'danger')
     });
   }
 
