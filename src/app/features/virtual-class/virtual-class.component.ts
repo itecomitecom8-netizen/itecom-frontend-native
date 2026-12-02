@@ -253,7 +253,7 @@ interface InviteFailure { email: string; name: string; reason: string; }
               <!-- Séance à venir : titre et durée modifiables -->
               <button *ngIf="canSeeAttendance(vc) && vc.status === 'SCHEDULED'"
                       class="btn btn-outline-primary w-100 mt-2" (click)="openEdit(vc)">
-                <i class="bi bi-pencil-square me-2"></i>Modifier le titre et la durée
+                <i class="bi bi-pencil-square me-2"></i>Modifier le titre
               </button>
               <button *ngIf="canSeeAttendance(vc) && vc.status !== 'CANCELLED' && !(vc.status === 'COMPLETED' && vc.hasRecording)"
                       class="btn btn-outline-secondary w-100 mt-2" (click)="openInvites(vc)">
@@ -315,8 +315,9 @@ interface InviteFailure { email: string; name: string; reason: string; }
                   <input type="datetime-local" class="form-control" [(ngModel)]="newClass.scheduledAt">
                 </div>
                 <div class="col-5">
-                  <label class="form-label fw-semibold">Durée (min)</label>
-                  <input type="number" class="form-control" [(ngModel)]="newClass.durationMinutes" value="60">
+                  <label class="form-label fw-semibold">Durée</label>
+                  <input type="text" class="form-control" value="2 h (120 min)" readonly
+                         title="Un cours dure 2 h, comptées à partir de son démarrage">
                 </div>
               </div>
               <div class="mb-3">
@@ -400,13 +401,8 @@ interface InviteFailure { email: string; name: string; reason: string; }
                 <label class="form-label fw-semibold" for="vc-edit-title">Titre du cours</label>
                 <input id="vc-edit-title" type="text" class="form-control" [(ngModel)]="editTitle" maxlength="255">
               </div>
-              <div class="mb-2">
-                <label class="form-label fw-semibold" for="vc-edit-duration">Durée (minutes)</label>
-                <input id="vc-edit-duration" type="number" class="form-control" [(ngModel)]="editDuration" min="5" max="600">
-                <div class="form-text">
-                  La séance se terminera automatiquement à la fin de cette durée
-                  <span *ngIf="editDuration > 0">(fin prévue à {{ editEndLabel }})</span>.
-                </div>
+              <div class="mb-2 small text-muted">
+                <i class="bi bi-clock me-1"></i>Durée : 2 h, comptées à partir du démarrage du cours (fin automatique au bout de 2 h).
               </div>
               <div *ngIf="editError" class="alert alert-danger py-2 small mb-0">{{ editError }}</div>
             </div>
@@ -564,7 +560,7 @@ export class VirtualClassComponent implements OnInit {
   showCreateModal = false;
   deletingRecording: VirtualClass | null = null;
   deleteLoading = false;
-  newClass: any = { title: '', description: '', scheduledAt: '', durationMinutes: 60 };
+  newClass: any = { title: '', description: '', scheduledAt: '', durationMinutes: 120 };
   newStudents: PickedStudent[] = [];
   newLevels = new Set<string>();
   newTeacherId: number | null = null;
@@ -602,14 +598,11 @@ export class VirtualClassComponent implements OnInit {
     const vc = this.editing;
     if (!vc || this.editSaving) return;
     const title = this.editTitle.trim();
-    const duration = Math.round(Number(this.editDuration));
+    // Durée imposée : 2 h (le serveur l'applique aussi)
+    const duration = 120;
     if (!title) { this.editError = 'Saisissez le titre du cours.'; return; }
-    if (!(duration >= 5 && duration <= 600)) { this.editError = 'La durée doit être comprise entre 5 et 600 minutes.'; return; }
-    if (title === vc.title && duration === vc.durationMinutes) { this.editing = null; return; }
-    const changes = [
-      title !== vc.title ? `Titre : « ${vc.title} » → « ${title} »` : '',
-      duration !== vc.durationMinutes ? `Durée : ${vc.durationMinutes} min → ${duration} min (fin à ${this.editEndLabel})` : ''
-    ].filter(Boolean).join('\n');
+    if (title === vc.title) { this.editing = null; return; }
+    const changes = `Titre : « ${vc.title} » → « ${title} »`;
     const ok = await this.dialogs.confirm({ title: 'Enregistrer les modifications ?', message: changes,
       icon: 'bi-pencil-square', confirmText: 'Oui, enregistrer' });
     if (!ok) return;
@@ -1108,7 +1101,7 @@ export class VirtualClassComponent implements OnInit {
 
     this.creating = false;
     this.showCreateModal = false;
-    this.newClass = { title: '', description: '', scheduledAt: '', durationMinutes: 60 };
+    this.newClass = { title: '', description: '', scheduledAt: '', durationMinutes: 120 };
     this.newStudents = [];
     this.newLevels = new Set();
     this.newTeacherId = null;

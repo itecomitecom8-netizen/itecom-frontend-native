@@ -19,6 +19,8 @@ interface VirtualClass {
   title: string;
   description: string;
   scheduledAt: string;
+  /** Démarrage réel (passage « En cours ») : les 2 h comptent à partir de là. */
+  startedAt?: string | null;
   durationMinutes: number;
   roomName: string;
   recordingUrl: string | null;
@@ -850,6 +852,10 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       await firstValueFrom(this.http.put(`/api/teacher/virtual-classes/${this.vc.id}/status`, {},
         { params: { status: 'ONGOING', early: 'true' } }));
       this.vc.status = 'ONGOING';
+      // Démarré maintenant : les 2 h comptent à partir d'ici
+      this.vc.startedAt = new Date().toISOString();
+      if (this.endTicker) clearInterval(this.endTicker);
+      this.startEndTimer();
       return true;
     } catch {
       return false;
@@ -1321,15 +1327,18 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   private startEndTimer() {
     if (!this.vc || !this.isTeacher || !this.vc.durationMinutes) return;
     const durationMs = this.vc.durationMinutes * 60 * 1000;
-    const scheduledEnd = new Date(this.vc.scheduledAt).getTime() + durationMs;
-    // Séance démarrée après son heure de fin prévue (retard, séance rouverte) : la durée compte depuis l'entrée
-    const key = `vc-room-entered-${this.vc.id}`;
-    let entered = Date.now();
-    try {
-      const stored = Number(sessionStorage.getItem(key));
-      if (stored > 0) entered = stored; else sessionStorage.setItem(key, String(entered));
-    } catch { /* stockage indisponible : l'entrée compte depuis maintenant */ }
-    this.endAt = scheduledEnd > entered ? scheduledEnd : entered + durationMs;
+    // Les 2 h du cours comptent à partir de son démarrage réel (enregistré par le serveur), même s'il a
+    // commencé en retard ou en avance. Séance ancienne sans cette information : depuis l'entrée dans la salle.
+    let started = this.vc.startedAt ? new Date(this.vc.startedAt).getTime() : NaN;
+    if (!(started > 0)) {
+      const key = `vc-room-entered-${this.vc.id}`;
+      started = Date.now();
+      try {
+        const stored = Number(sessionStorage.getItem(key));
+        if (stored > 0) started = stored; else sessionStorage.setItem(key, String(started));
+      } catch { /* stockage indisponible : depuis maintenant */ }
+    }
+    this.endAt = started + durationMs;
     this.endTicker = setInterval(() => this.tickEnd(), 1000);
     this.tickEnd();
   }
