@@ -396,7 +396,7 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
         if (this.isTeacher) {
           this.refreshParticipants();
           this.refreshLive();
-          this.participantsPoll = setInterval(() => { this.refreshParticipants(); this.refreshLive(); }, 10_000);
+          this.participantsPoll = setInterval(() => { this.refreshParticipants(); this.refreshLive(); this.refreshDuration(); }, 10_000);
           this.refreshFloor();
           this.floorTimer = setInterval(() => this.refreshFloor(), 2500);
         }
@@ -1377,6 +1377,24 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   }
 
   /** Fin prévue de la séance ; chrono 2 minutes avant, puis arrêt et sauvegarde automatiques (côté animateur). */
+  /** Durée modifiée pendant le cours (prolongé ou raccourci) : la fin automatique suit. */
+  private refreshDuration() {
+    if (!this.vc || this.ending || this.autoEnded) return;
+    this.http.get<VirtualClass>(`/api/virtual-classes/${this.vc.id}`, { context: new HttpContext().set(SILENT_ERRORS, true) }).subscribe({
+      next: fresh => {
+        if (!this.vc || (fresh.durationMinutes === this.vc.durationMinutes && fresh.startedAt === this.vc.startedAt)) return;
+        const longer = fresh.durationMinutes > this.vc.durationMinutes;
+        this.vc.durationMinutes = fresh.durationMinutes;
+        this.vc.startedAt = fresh.startedAt;
+        if (this.endTicker) clearInterval(this.endTicker);
+        this.startEndTimer();
+        this.dialogs.toast(`Durée du cours : ${fresh.durationMinutes} min (fin à ${new Date(this.endAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}).`,
+          longer ? 'success' : 'info', 6000);
+      },
+      error: () => {}
+    });
+  }
+
   private startEndTimer() {
     if (!this.vc || !this.isTeacher || !this.vc.durationMinutes) return;
     const durationMs = this.vc.durationMinutes * 60 * 1000;
