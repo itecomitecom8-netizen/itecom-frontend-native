@@ -46,6 +46,8 @@ export class VoiceLink {
 
   /** Ouvre le canal ; resolve quand il est prêt, reject s'il est refusé. */
   open(): Promise<void> {
+    // Contexte de lecture créé tout de suite : s'il est bloqué (pas encore de clic), playbackBlocked le signale
+    if (!this.playCtx) { try { this.ownPlayCtx ??= new AudioContext(); this.ownPlayCtx.resume().catch(() => {}); } catch { /* lecture impossible */ } }
     return new Promise((resolve, reject) => {
       const ws = new WebSocket(this.url);
       ws.binaryType = 'arraybuffer';
@@ -119,6 +121,23 @@ export class VoiceLink {
     if (this.nextTime < now + 0.05 || this.nextTime > now + 0.5) this.nextTime = now + 0.15;
     src.start(this.nextTime);
     this.nextTime += audio.duration;
+  }
+
+  /** Le navigateur bloque le son tant que la personne n'a pas cliqué sur la page. */
+  get playbackBlocked(): boolean {
+    const ctx = this.playCtx || this.ownPlayCtx;
+    return !!ctx && ctx.state === 'suspended';
+  }
+
+  /** À appeler dans un clic (« Activer le son ») : débloque la lecture. */
+  resumePlayback(): Promise<void> {
+    const ctx = this.playCtx || this.ownPlayCtx;
+    return ctx ? ctx.resume().catch(() => {}) : Promise.resolve();
+  }
+
+  /** Connexion audio ouverte. */
+  get connected(): boolean {
+    return !!this.ws && this.ws.readyState === WebSocket.OPEN;
   }
 
   private stopSending() {

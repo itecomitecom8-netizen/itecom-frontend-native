@@ -124,7 +124,7 @@ interface RollCall {
               <video #preview [hidden]="!recording" class="stage-video" muted playsinline autoplay></video>
               <!-- Étudiants, et animateurs qui ne diffusent pas : le direct -->
               <app-live-player *ngIf="!isTeacher || liveByOther" [statusUrl]="'/api/virtual-classes/' + vc.id + '/live'"
-                               [forceMute]="studentSpeaking"></app-live-player>
+                               [forceMute]="studentSpeaking || voiceReady"></app-live-player>
               <!-- Professeur pas encore en direct -->
               <div *ngIf="isTeacher && !recording && !liveByOther" class="stage-idle">
                 <i class="bi bi-broadcast display-5 mb-2"></i>
@@ -164,6 +164,12 @@ interface RollCall {
                 <button class="tool danger" (click)="confirmStopRecording()" title="Arrêter la diffusion">
                   <i class="bi bi-stop-circle"></i><span>Arrêter</span></button>
               </ng-container>
+              <!-- Hors diffusion : micro de la conférence audio -->
+              <button *ngIf="!recording" class="tool" [class.off]="!micOn" (click)="toggleMic()" [title]="micOn ? 'Couper le micro' : 'Activer le micro'">
+                <i class="bi" [ngClass]="micOn ? 'bi-mic-fill' : 'bi-mic-mute-fill'"></i>
+                <span>{{ micOn ? 'Micro' : 'Micro coupé' }}</span></button>
+              <button *ngIf="voiceBlocked" class="tool" (click)="unlockVoice()" title="Le navigateur attend un clic pour jouer le son">
+                <i class="bi bi-volume-up-fill text-warning"></i><span>Activer le son</span></button>
               <span *ngIf="!recording && liveByOther" class="badge bg-danger"><i class="bi bi-broadcast me-1"></i>EN DIRECT · {{ liveBy }}</span>
               <button *ngIf="floorCanManage" class="tool" [class.on]="hands.length > 0" (click)="showHands = !showHands" title="Mains levées">
                 <i class="bi bi-hand-index-thumb"></i><span>Mains <span *ngIf="hands.length" class="badge bg-warning text-dark">{{ hands.length }}</span></span></button>
@@ -660,6 +666,9 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   private hostVoice: VoiceLink | null = null;
   private broadcastMicGain: GainNode | null = null;
   private hostVoiceMic: MediaStream | null = null;
+  private hostVoiceStarting = false;
+  private hostVoiceForRec = false;
+  private voiceErrorShown = false;
   private lastHandCount = 0;
 
   readonly studentVoiceUrl = () => voiceSocketUrl(this.vc!.id, { token: this.authService.getToken() || '' });
@@ -667,6 +676,8 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
   toggleMic() {
     this.micOn = !this.micOn;
     this.micStream?.getAudioTracks().forEach(t => t.enabled = this.micOn);
+    this.hostVoiceMic?.getAudioTracks().forEach(t => t.enabled = this.micOn);
+    this.hostVoice?.resumePlayback();
     this.dialogs.toast(this.micOn ? 'Micro activé : les étudiants vous entendent.' : 'Micro coupé : les étudiants ne vous entendent plus.',
       this.micOn ? 'success' : 'warning');
   }
@@ -714,10 +725,8 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
         this.lastHandCount = this.hands.length;
         const changed = (f.speaker?.key || null) !== (this.speaker?.key || null);
         this.speaker = f.speaker;
-        if (changed) {
-          this.stopHostVoice();
-          if (f.speaker && f.canManage) this.startHostVoice();
-        }
+        // Conférence audio : toujours branchée (et rebranchée si la diffusion commence ou s'arrête)
+        this.ensureHostVoice();
       },
       error: () => {}
     });
@@ -769,12 +778,22 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
     this.http.delete(`/api/virtual-classes/${this.vc.id}/floor`).subscribe({ next: () => this.refreshFloor(), error: () => {} });
   }
 
+  /** La conférence est-elle branchée comme il faut (ouverte, et sur la diffusion si elle est en cours) ? */
+  private ensureHostVoice() {
+    if (!this.vc || this.hostVoiceStarting) return;
+    if (this.hostVoice && this.hostVoice.connected && this.hostVoiceForRec === this.recording) return;
+    this.stopHostVoice();
+    this.startHostVoice();
+  }
+
   /**
-   * Canal audio avec l'étudiant qui a la parole : sa voix est jouée ici et ajoutée au cours diffusé
-   * (toute la classe l'entend, elle est enregistrée) ; votre micro lui est envoyé en direct.
+   * Conférence audio de la classe : tout le monde s'entend en temps réel (micros ouverts par défaut).
+   * Pendant la diffusion, les voix des participants sont aussi ajoutées au cours enregistré.
    */
   private async startHostVoice() {
     if (!this.vc || this.hostVoice) return;
+    this.hostVoiceStarting = true;
+    this.hostVoiceForRec = this.recording;
     const ctx = this.recording ? this.recordingAudioCtx : null;
     const outputs: AudioNode[] = ctx ? [ctx.destination, ...(this.recordingDest ? [this.recordingDest] : [])] : [];
     const link = new VoiceLink(voiceSocketUrl(this.vc.id, { token: this.authService.getToken() || '' }), ctx || undefined,
@@ -783,20 +802,32 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
     this.voiceReady = false;
     try {
       await link.open();
-      let mic = this.micStream;
+      let mic = this.recording ? this.micStream : null;
       if (!mic) {
-        mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-        this.hostVoiceMic = mic;
+        try {
+          mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+          mic.getAudioTracks().forEach(t => t.enabled = this.micOn);
+          this.hostVoiceMic = mic;
+        } catch { mic = null; }
       }
       if (this.hostVoice === link) {
-        link.sendFrom(mic);
+        if (mic) link.sendFrom(mic);
         this.voiceReady = true;
+        this.voiceErrorShown = false;
         if (!this.micMeterTimer) this.startMicMeter();
       }
     } catch {
-      if (this.hostVoice === link) this.dialogs.toast("Le canal audio avec l'étudiant n'a pas pu s'ouvrir. Réessayez de lui donner la parole.", 'danger', 6000);
+      if (this.hostVoice === link && !this.voiceErrorShown) {
+        this.voiceErrorShown = true;
+        this.dialogs.toast("La conférence audio n'a pas pu s'ouvrir : nouvel essai automatique.", 'warning', 6000);
+      }
     }
+    this.hostVoiceStarting = false;
   }
+
+  /** Le navigateur bloque le son de la conférence tant qu'on n'a pas cliqué sur la page. */
+  get voiceBlocked(): boolean { return !!this.hostVoice?.playbackBlocked; }
+  unlockVoice() { this.hostVoice?.resumePlayback(); }
 
   private stopHostVoice() {
     this.hostVoice?.close();
@@ -1064,8 +1095,8 @@ export class VirtualClassRoomComponent implements OnInit, OnDestroy {
       this.mediaRecorder.start(VirtualClassRoomComponent.CHUNK_MS);
       this.recording = true;
       this.startMicMeter();
-      // Un étudiant avait la parole (changement de source) : son canal est rebranché sur la nouvelle diffusion
-      if (this.speaker && this.floorCanManage) { this.stopHostVoice(); this.startHostVoice(); }
+      // Conférence rebranchée sur la diffusion (les voix des participants entrent dans le cours enregistré)
+      this.ensureHostVoice();
       return true;
     } catch (e) {
       this.displayStream?.getTracks().forEach(t => t.stop());
