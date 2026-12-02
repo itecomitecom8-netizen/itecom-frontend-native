@@ -212,16 +212,15 @@ interface InviteFailure { email: string; name: string; reason: string; }
                 <i class="bi bi-play-circle me-2"></i>Démarrer la session
                 <small *ngIf="isBeforeStart(vc)" class="d-block fw-normal opacity-75">prévue le {{ vc.scheduledAt | date:'dd/MM à HH:mm' }}</small>
               </button>
-              <button *ngIf="vc.status === 'SCHEDULED' && !isOverdue(vc) && authService.isStudent" class="btn btn-outline-primary w-100" disabled>
-                <i class="bi bi-bell me-2"></i>Rappel activé
+              <!-- Entrée libre : l'étudiant peut entrer dans la salle à tout moment -->
+              <button *ngIf="vc.status === 'SCHEDULED' && authService.isStudent" class="btn btn-outline-primary w-100" (click)="joinRoom(vc.id)">
+                <i class="bi bi-box-arrow-in-right me-2"></i>Entrer dans la salle
               </button>
               <div *ngIf="vc.status === 'SCHEDULED' && isOverdue(vc)" class="d-grid">
                 <button *ngIf="authService.isTeacher || authService.isAdmin" class="btn btn-outline-primary w-100" (click)="startSession(vc)">
                   <i class="bi bi-play-circle me-2"></i>Démarrer en retard
                 </button>
-                <button *ngIf="authService.isStudent" class="btn btn-outline-secondary w-100" disabled>
-                  <i class="bi bi-archive me-2"></i>Session non tenue
-                </button>
+
               </div>
               <!-- Vidéo du cours importée à la main (copie de secours après un envoi raté) -->
               <div *ngIf="canImportRecording(vc)" class="mb-2">
